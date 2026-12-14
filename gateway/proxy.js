@@ -53,9 +53,93 @@ function serveStatic(req, res) {
   return true;
 }
 
-const server = http.createServer((req, res) => {
+// Extension menu API: enumerate installed extensions via CDP (through our
+// own proxy port, so the router mTLS hop is reused) and open an extension
+// page (popup/options) as a new tab. The viewer has no browser toolbar, so
+// this is how extension UIs are reached.
+function cdpSession(wsPath) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}${wsPath}`);
+    let id = 0; const pend = new Map();
+    ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id && pend.has(m.id)) { pend.get(m.id)(m); pend.delete(m.id); } };
+    ws.onerror = (e) => reject(new Error('cdp ws error'));
+    ws.onopen = () => resolve({
+      send: (method, params = {}) => new Promise((r) => { const i = ++id; pend.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); }),
+      close: () => ws.close(),
+    });
+  });
+}
+async function actorJson(p) {
+  const r = await fetch(`http://127.0.0.1:${PORT}${p}`);
+  if (!r.ok) throw new Error(`actor ${p} -> ${r.status}`);
+  return r.json();
+}
+async function listExtensions() {
+  const targets = await actorJson('/json/list');
+  const seen = new Map();
+  for (const t of targets) {
+    const m = t.url.match(/^chrome-extension:\/\/([a-p]{32})\//);
+    if (m && t.webSocketDebuggerUrl && !seen.has(m[1])) seen.set(m[1], t);
+  }
+  const out = [];
+  for (const [extId, t] of seen) {
+    let info = { id: extId, name: extId, popup: null, options: null };
+    try {
+      const s = await cdpSession(new URL(t.webSocketDebuggerUrl).pathname);
+      const expr = `(() => { try { const mf = chrome.runtime.getManifest(); let name = mf.name || '';
+        const mm = name.match(/^__MSG_(.+)__$/); if (mm) name = chrome.i18n.getMessage(mm[1]) || name;
+        return JSON.stringify({ name, popup: (mf.action && mf.action.default_popup) || null,
+          options: mf.options_page || (mf.options_ui && mf.options_ui.page) || null }); } catch (e) { return null; } })()`;
+      const r = await s.send('Runtime.evaluate', { expression: expr, returnByValue: true });
+      const v = r.result && r.result.result && r.result.result.value;
+      if (v) info = { id: extId, ...JSON.parse(v) };
+      s.close();
+    } catch (e) { log('extension manifest error', extId, e.message); }
+    out.push(info);
+  }
+  return out;
+}
+async function openExtensionPage(url) {
+  if (!/^chrome-extension:\/\/[a-p]{32}\//.test(url)) throw new Error('bad extension url');
+  const ver = await actorJson('/json/version');
+  const s = await cdpSession(new URL(ver.webSocketDebuggerUrl).pathname);
+  const r = await s.send('Target.createTarget', { url });
+  s.close();
+  if (r.error) throw new Error(JSON.stringify(r.error));
+  return r.result;
+}
+async function handleApi(req, res) {
+  const url = new URL(req.url, 'http://x');
+  if (url.pathname === '/api/extensions' && req.method === 'GET') {
+    lastActivity = Date.now();
+    try {
+      const exts = await listExtensions();
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(exts));
+    } catch (e) { log('listExtensions error', e.message); res.writeHead(502); res.end('bad gateway'); }
+    return true;
+  }
+  if (url.pathname === '/api/extensions/open' && req.method === 'POST') {
+    lastActivity = Date.now();
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', async () => {
+      try {
+        const { url: extUrl } = JSON.parse(body || '{}');
+        await openExtensionPage(String(extUrl || ''));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+      } catch (e) { log('openExtension error', e.message); res.writeHead(400); res.end('bad request'); }
+    });
+    return true;
+  }
+  return false;
+}
+
+const server = http.createServer(async (req, res) => {
   if (req.url === '/healthz') { res.writeHead(200); return res.end('ok'); }
   if (serveStatic(req, res)) return;
+  if (await handleApi(req, res)) return;
   lastActivity = Date.now();
   const headers = { ...req.headers, 'ate-target-actor': TARGET, host: ROUTER_HOST };
   delete headers['x-forwarded-for'];

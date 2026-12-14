@@ -83,3 +83,6 @@ body { position: fixed; inset: 0; -webkit-user-select: none; user-select: none; 
 #tabs .t-close:hover { background: rgba(255,255,255,.15); }
 @media (max-width: 640px) { #tabs .tab { max-width: 150px; } }
 @media (pointer: coarse) { #tabs .t-close { width: 30px; height: 30px; } }
+#extmenu { position: absolute; top: 44px; right: 8px; z-index: 50; background: #222; border: 1px solid #444; border-radius: 8px; padding: 4px; min-width: 200px; box-shadow: 0 4px 16px rgba(0,0,0,.5); }
+#extmenu .extitem { display: block; width: 100%; text-align: left; background: none; border: none; color: #eee; padding: 8px 10px; font-size: 14px; border-radius: 6px; cursor: pointer; }
+#extmenu .extitem:hover { background: #333; }

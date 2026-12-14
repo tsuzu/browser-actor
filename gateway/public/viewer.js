@@ -564,10 +564,40 @@
   if (FS_SUPPORTED && !STANDALONE) {
     $('fs').addEventListener('click', () => (isFullscreen() ? exitFullscreen() : enterFullscreen()));
   } else $('fs').hidden = true;
-  $('ext').addEventListener('click', () => {
-    const t = tabs.find((x) => x.url.startsWith('chrome-extension://'));
-    if (t) send({ type: 'switchTab', id: t.id });
-    else send({ type: 'navigate', url: 'chrome-extension://aagbjpmhfnebmaefglhefbkmadoogonj/app/app.html' });
+  $('ext').addEventListener('click', async () => {
+    const menu = $('extmenu');
+    if (!menu.hidden) { menu.hidden = true; return; }
+    menu.innerHTML = '<div class="extitem">Loading…</div>';
+    menu.hidden = false;
+    try {
+      const exts = await (await fetch('/api/extensions')).json();
+      menu.innerHTML = '';
+      if (!exts.length) menu.innerHTML = '<div class="extitem">No extensions</div>';
+      for (const ext of exts) {
+        const pages = [];
+        if (ext.popup) pages.push(['Popup', ext.popup]);
+        if (ext.options) pages.push(['Options', ext.options]);
+        if (!pages.length) pages.push(['Open', '']);
+        for (const [label, page] of pages) {
+          const item = document.createElement('button');
+          item.className = 'extitem';
+          item.textContent = pages.length > 1 ? `${ext.name} — ${label}` : ext.name;
+          item.addEventListener('click', async () => {
+            menu.hidden = true;
+            const url = `chrome-extension://${ext.id}/${page}`;
+            const t = tabs.find((x) => x.url.startsWith(`chrome-extension://${ext.id}/`));
+            if (t && page) send({ type: 'switchTab', id: t.id });
+            else await fetch('/api/extensions/open', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url }) });
+          });
+          menu.appendChild(item);
+        }
+      }
+    } catch (e) {
+      menu.innerHTML = '<div class="extitem">Failed to load extensions</div>';
+    }
+  });
+  document.addEventListener('click', (e) => {
+    if (!$('extmenu').hidden && !$('extmenu').contains(e.target) && e.target !== $('ext')) $('extmenu').hidden = true;
   });
   $('back').addEventListener('click', () => send({ type: 'history', dir: 'back' }));
   $('fwd').addEventListener('click', () => send({ type: 'history', dir: 'forward' }));
