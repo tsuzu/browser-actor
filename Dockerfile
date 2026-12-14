@@ -53,3 +53,5 @@ COPY public ./public
 ENV PORT=80 CHROME_PROFILE=/data/profile STATE_DIR=/data/state
 EXPOSE 80
 CMD ["node", "server.js"]
+
+LABEL org.opencontainers.image.source="https://github.com/tsuzu/browser-actor"
