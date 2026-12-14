@@ -1,0 +1,9 @@
+rules:
+- tlsPassthrough:
+    hostnames: ["*"]
+    ports:
+      numbers: [443]
+- http:
+    hostnames: ["*"]
+    ports:
+      numbers: [80]

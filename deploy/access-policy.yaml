@@ -1,0 +1,5 @@
+bindings:
+- role: owner
+  members:
+  - user:system:serviceaccount:ate-system:ate-client
+  - user:system:serviceaccount:browser:browser-gateway

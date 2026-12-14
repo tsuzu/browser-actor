@@ -1,0 +1,25 @@
+metadata:
+  atespace: browser
+  name: browser-v1
+workerSelector:
+  matchLabels:
+    workload: browser
+containers:
+- name: browser
+  image: ghcr.io/tsuzu/browser-actor@sha256:d8b960334c9f391d7930c8b121765d44039012b050b2b14ba8cb6095d5ea7975
+  wakeupProbe:
+    httpGet:
+      path: /readyz
+      port: 80
+  volumeMounts:
+  - name: data
+    mountPath: /data
+resources:
+  limits:
+    cpuMillicores: 1500
+    memoryBytes: 3221225472
+snapshotConfig:
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY
+volumes:
+- name: data
+  durableDir: {}
