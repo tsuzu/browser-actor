@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PoC Test Page 2</title>
+<style>
+  body { font: 16px/1.4 system-ui, "Noto Sans CJK JP", sans-serif; margin: 0; padding: 12px; background: #fef3c7; }
+  #size { background: #b45309; color: #fff; font: bold 22px/1.2 monospace; padding: 8px 12px; border-radius: 6px; }
+  a, button { font-size: 20px; }
+</style></head>
+<body>
+<div id="size">— x —</div>
+<h1>Page 2 ✔</h1>
+<p>Use the viewer's ◀ Back button to return to the test page, then ▶ Forward to come back here.</p>
+<p><a id="back1" href="/testpage">Link to test page (adds a new history entry)</a></p>
+<p><input id="p2input" placeholder="page-2 input" style="font-size:18px"></p>
+<script>
+  const el = document.getElementById('size');
+  const show = () => { el.textContent = `${innerWidth} x ${innerHeight}  (dpr ${devicePixelRatio})`; };
+  addEventListener('resize', show); show();
+</script>
+</body></html>

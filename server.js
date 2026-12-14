@@ -1,0 +1,641 @@
+'use strict';
+// CDP-based AI agent browser PoC — single Node process:
+//  - HTTP + WS on 0.0.0.0:8080 (viewer at /, test page at /testpage)
+//  - launches Chromium with --remote-debugging-port=9222 (bound to 127.0.0.1)
+//  - viewer channel: screencast frames + input + resize over one WebSocket
+//  - CDP passthrough (/json/*, /devtools/* and /cdp/<token>/...) for agent clients
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const net = require('net');
+const { spawn } = require('child_process');
+const { WebSocketServer } = require('ws');
+const { chromium } = require('playwright-core');
+
+const PORT = parseInt(process.env.PORT || '80', 10);
+const HOST = process.env.HOST || '0.0.0.0';
+const CDP_PORT = parseInt(process.env.CDP_PORT || '9222', 10);
+// Optional defense-in-depth token. In production the actor is only reachable
+// through atenet-router (allowlisted gateway identity) behind Pocket ID, so
+// no token is set; if POC_TOKEN is set it is enforced as before.
+const TOKEN = process.env.POC_TOKEN || '';
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const PROFILE_DIR = process.env.CHROME_PROFILE || '/data/profile';
+const EXT_DIR = process.env.EXT_DIR || '/opt/ext/1password';
+const START_URL = process.env.START_URL || 'about:blank';
+const JPEG_QUALITY = parseInt(process.env.JPEG_QUALITY || '70', 10);
+const STATE_DIR = process.env.STATE_DIR || '/data/state';
+const STATE_FILE = path.join(STATE_DIR, 'tabs.json');
+
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+// ---------------------------------------------------------------- token gate
+function tokenOk(req, url) {
+  if (!TOKEN) return true;
+  const q = url.searchParams.get('token');
+  const h = req.headers['x-poc-token'];
+  const auth = (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '');
+  return q === TOKEN || h === TOKEN || auth === TOKEN;
+}
+
+// ---------------------------------------------------------------- Chromium
+let chromeProc = null;
+function launchChromium(haveSavedTabs) {
+  const exe = process.env.CHROME_PATH || '/opt/chrome/chrome-linux64/chrome';
+  const args = [
+    '--headless=new',
+    `--remote-debugging-port=${CDP_PORT}`,
+    '--remote-debugging-address=127.0.0.1',
+    `--user-data-dir=${PROFILE_DIR}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--no-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--window-size=1280,800',
+    '--lang=ja-JP',
+    ...(fs.existsSync(path.join(EXT_DIR, 'manifest.json'))
+      ? [`--load-extension=${EXT_DIR}`, `--disable-extensions-except=${EXT_DIR}`] : []),
+    // First run: open START_URL. With saved tabs: let Chromium restore its own last session (keeps each tab's
+    // back/forward history); the server then reconciles those pages with state/tabs.json by URL (see restoreTabs).
+    ...(haveSavedTabs ? ['--restore-last-session'] : [START_URL]),
+  ];
+  log('launching chromium', exe);
+  chromeProc = spawn(exe, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  chromeProc.stderr.on('data', (d) => {
+    const s = d.toString();
+    if (/DevTools listening|FATAL/.test(s)) process.stderr.write('[chrome] ' + s);
+  });
+  chromeProc.on('exit', (code) => {
+    if (shuttingDown) return; // expected (we killed it)
+    shuttingDown = true; // pages "close" because the browser died -> must NOT be persisted as closed tabs
+    log('chromium exited', code);
+    process.exit(1);
+  });
+}
+
+async function waitForCdp() {
+  for (let i = 0; i < 100; i++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`);
+      if (r.ok) return r.json();
+    } catch {}
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error('Chromium CDP endpoint did not come up');
+}
+
+// ---------------------------------------------------------------- viewer state
+const viewers = new Set(); // ws clients
+let browser, context;
+let current = null; // { page, session }
+let screencastOn = false;
+let viewport = { width: 1280, height: 800, dpr: 1 };
+let lastHumanInput = 0;
+let agentConns = 0;
+let pendingAck = null; // { sessionId, timer }
+const navHooked = new WeakSet();
+
+function broadcast(obj) {
+  const s = JSON.stringify(obj);
+  for (const v of viewers) if (v.readyState === 1) v.send(s);
+}
+
+function status() {
+  return {
+    type: 'status',
+    url: current ? current.page.url() : '',
+    pages: context ? context.pages().length : 0,
+    agents: agentConns,
+    humanActive: Date.now() - lastHumanInput < 5000,
+    viewport,
+    nav: navState,
+  };
+}
+
+// ---------------------------------------------------------------- history (Back / Forward)
+// Source of truth is the shared page's CDP navigation history, so the state is right no matter who navigated
+// (human, agent, link, history.pushState, #hash).
+let navState = { canBack: false, canForward: false, index: 0, length: 0 };
+async function refreshNav() {
+  if (!current) return;
+  const session = current.session;
+  try {
+    const { currentIndex, entries } = await session.send('Page.getNavigationHistory');
+    if (!current || current.session !== session) return;
+    const next = { canBack: currentIndex > 0, canForward: currentIndex < entries.length - 1, index: currentIndex, length: entries.length };
+    const changed = JSON.stringify(next) !== JSON.stringify(navState);
+    navState = next;
+    if (changed) broadcast(status());
+  } catch {}
+}
+async function goHistory(delta) {
+  const { currentIndex, entries } = await current.session.send('Page.getNavigationHistory');
+  const target = entries[currentIndex + delta];
+  if (!target) return refreshNav();
+  await current.session.send('Page.navigateToHistoryEntry', { entryId: target.id });
+  setTimeout(refreshNav, 50); // events below also refresh; this covers bfcache restores that fire late
+}
+setInterval(() => broadcast(status()), 2000).unref();
+
+// ---------------------------------------------------------------- tab registry
+// Every page in the shared context gets a server-assigned id ("t1", "t2", …) that is stable for the page's lifetime
+// (never reused while the server runs). The list {id,title,url,active} is pushed to all viewers whenever it changes.
+const pageIds = new WeakMap();
+const titleCache = new WeakMap();
+let nextTabId = 1; // = nextSeq; monotonic, persisted, never reused (also across restarts and for closed tabs)
+let shuttingDown = false, restoring = false;
+function tabId(p) {
+  let id = pageIds.get(p);
+  if (!id) { id = 't' + nextTabId++; pageIds.set(p, id); scheduleSave(); }
+  return id;
+}
+const seqOf = (id) => parseInt(String(id).slice(1), 10) || 0;
+
+// ---------------------------------------------------------------- persistent registry: state/tabs.json
+// { nextSeq, activeId, tabs: [{id, url, title}] } — written atomically (tmp + rename) on every change.
+function loadState() {
+  try {
+    const st = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    const tabs = Array.isArray(st.tabs) ? st.tabs.filter((t) => /^t\d+$/.test(t.id) && typeof t.url === 'string') : [];
+    const maxSeq = tabs.reduce((m, t) => Math.max(m, seqOf(t.id)), 0);
+    return { nextSeq: Math.max(Number(st.nextSeq) || 1, maxSeq + 1), activeId: st.activeId || null, tabs };
+  } catch (e) {
+    if (e.code !== 'ENOENT') log('state: unreadable', STATE_FILE, e.message, '-> first-run behaviour');
+    return null;
+  }
+}
+function snapshotState() {
+  const tabs = livePages()
+    .filter((p) => pageIds.has(p))
+    .map((p) => ({ id: pageIds.get(p), url: p.url(), title: titleCache.get(p) || '' }))
+    .sort((a, b) => seqOf(a.id) - seqOf(b.id));
+  const activeId = current && pageIds.has(current.page) ? pageIds.get(current.page) : (tabs.length ? tabs[tabs.length - 1].id : null);
+  return { nextSeq: nextTabId, activeId, tabs };
+}
+let lastSavedJson = '';
+function saveStateNow() {
+  if (restoring || !context) return;
+  const j = JSON.stringify(snapshotState(), null, 2);
+  if (j === lastSavedJson) return;
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const tmp = `${STATE_FILE}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, j + '\n');
+  fs.renameSync(tmp, STATE_FILE); // atomic replace on POSIX
+  lastSavedJson = j;
+}
+let saveTimer = null;
+function scheduleSave() {
+  if (shuttingDown || restoring) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    // A page "close" caused by the browser going away is not a user closing a tab: don't persist it.
+    if (shuttingDown || !browser || !browser.isConnected()) return;
+    try { saveStateNow(); } catch (e) { log('state save error', e.message); }
+  }, 25);
+}
+const livePages = () => (context ? context.pages().filter((p) => !p.isClosed()) : []);
+const pageById = (id) => livePages().find((p) => pageIds.get(p) === id) || null;
+function registerPage(p, savedId) {
+  if (p.__registered) return;
+  p.__registered = true;
+  if (savedId) pageIds.set(p, savedId);
+  tabId(p);
+  p.on('close', () => { if (shuttingDown) return; onPageClosed(p); pushTabs(); scheduleSave(); });
+  p.on('framenavigated', (f) => { if (f === p.mainFrame()) pushTabs(); });
+  p.on('domcontentloaded', () => pushTabs());
+  p.on('load', () => pushTabs());
+}
+async function tabList() {
+  const out = [];
+  // ordered by seq = creation order, stable across restarts
+  for (const p of livePages().filter((x) => pageIds.has(x)).sort((a, b) => seqOf(pageIds.get(a)) - seqOf(pageIds.get(b)))) {
+    let title = titleCache.get(p) || '';
+    try {
+      title = await Promise.race([p.title(), new Promise((r) => setTimeout(() => r(title), 500))]);
+      titleCache.set(p, title);
+    } catch {}
+    out.push({ id: tabId(p), title, url: p.url(), active: !!current && current.page === p });
+  }
+  return out;
+}
+let tabsTimer = null, lastTabsJson = '';
+function pushTabs() { clearTimeout(tabsTimer); tabsTimer = setTimeout(() => sendTabs().catch(() => {}), 30); }
+async function sendTabs() {
+  const tabs = await tabList();
+  const j = JSON.stringify(tabs);
+  if (j === lastTabsJson) return; // only on change (periodic refresh below catches JS title changes)
+  lastTabsJson = j;
+  broadcast({ type: 'tabs', tabs });
+  scheduleSave(); // open / close / navigate / title / active change -> persist
+}
+setInterval(pushTabs, 2000).unref();
+
+// attachTo is serialized: a tab switch, follow-newest and close-fallback can never interleave.
+let attachChain = Promise.resolve();
+function attachTo(page) {
+  attachChain = attachChain.then(() => doAttach(page)).catch((e) => log('attach error', e.message));
+  return attachChain;
+}
+async function doAttach(page) {
+  if (page.isClosed()) return;
+  if (current && current.page === page) return;
+  const prev = current;
+  current = null;
+  screencastOn = false;
+  if (prev) {
+    try { await prev.session.send('Page.stopScreencast'); } catch {}
+    try { await prev.session.detach(); } catch {}
+  }
+  const session = await context.newCDPSession(page);
+  current = { page, session };
+  if (!navHooked.has(page)) {
+    navHooked.add(page);
+    page.on('framenavigated', (f) => { if (f === page.mainFrame() && current && current.page === page) broadcast(status()); });
+  }
+  log('viewer attached to page', page.url());
+  session.on('Page.screencastFrame', onFrame);
+  session.on('Page.frameNavigated', (ev) => { if (!ev.frame.parentId) { refreshNav(); broadcast(status()); } });
+  session.on('Page.navigatedWithinDocument', () => { refreshNav(); broadcast(status()); });
+  await session.send('Page.enable');
+  await refreshNav();
+  await applyViewport();
+  // Headless Chromium throttles painting of background tabs -> bring the viewed one to front so frames keep coming.
+  await session.send('Page.bringToFront').catch(() => {});
+  if (viewers.size) await startScreencast();
+  broadcast(status());
+  pushTabs();
+}
+
+function onFrame(ev) {
+  if (!viewers.size) {
+    current && current.session.send('Page.screencastFrameAck', { sessionId: ev.sessionId }).catch(() => {});
+    return;
+  }
+  const header = Buffer.from(JSON.stringify({ sessionId: ev.sessionId, metadata: ev.metadata }));
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(header.length);
+  const msg = Buffer.concat([len, header, Buffer.from(ev.data, 'base64')]);
+  for (const v of viewers) if (v.readyState === 1) v.send(msg);
+  // Safety net: if no viewer acks within 1s (e.g. disconnected mid-frame), ack anyway.
+  if (pendingAck) clearTimeout(pendingAck.timer);
+  pendingAck = { sessionId: ev.sessionId, timer: setTimeout(() => ackFrame(ev.sessionId), 1000) };
+}
+
+function ackFrame(sessionId) {
+  if (!pendingAck || pendingAck.sessionId !== sessionId) return; // already acked
+  clearTimeout(pendingAck.timer);
+  pendingAck = null;
+  if (current) current.session.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
+}
+
+async function startScreencast() {
+  if (!current) return;
+  const { width, height, dpr } = viewport;
+  await current.session.send('Page.startScreencast', {
+    format: 'jpeg',
+    quality: JPEG_QUALITY,
+    maxWidth: Math.round(width * dpr),
+    maxHeight: Math.round(height * dpr),
+    everyNthFrame: 1,
+  });
+  screencastOn = true;
+}
+
+async function stopScreencast() {
+  screencastOn = false;
+  if (current) await current.session.send('Page.stopScreencast').catch(() => {});
+}
+
+async function applyViewport() {
+  if (!current) return;
+  const { width, height, dpr } = viewport;
+  const s = current.session;
+  // Real resize: change the window bounds (best effort) and override device metrics so
+  // the page's layout viewport (window.innerWidth/innerHeight) becomes exactly the client size.
+  try {
+    const { windowId } = await s.send('Browser.getWindowForTarget');
+    await s.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } }).catch(() => {});
+    await s.send('Browser.setWindowBounds', { windowId, bounds: { width, height } });
+  } catch (e) { /* not fatal in headless */ }
+  await s.send('Emulation.setDeviceMetricsOverride', {
+    width, height, deviceScaleFactor: dpr, mobile: false,
+    screenWidth: width, screenHeight: height,
+  });
+}
+
+let resizeChain = Promise.resolve();
+function requestResize(w, h, dpr) {
+  w = Math.max(200, Math.min(4096, Math.round(w)));
+  h = Math.max(150, Math.min(4096, Math.round(h)));
+  dpr = Math.max(1, Math.min(3, Number(dpr) || 1));
+  resizeChain = resizeChain.then(async () => {
+    if (viewport.width === w && viewport.height === h && viewport.dpr === dpr) return;
+    viewport = { width: w, height: h, dpr };
+    log('resize ->', w, 'x', h, '@', dpr);
+    const wasOn = screencastOn;
+    if (wasOn) await stopScreencast();
+    await applyViewport();
+    if (wasOn || viewers.size) await startScreencast();
+    // Keep a focused text field visible after the viewport shrinks (e.g. iOS soft keyboard opened).
+    current && current.session.send('Runtime.evaluate', { expression:
+      `(() => { const a = document.activeElement; if (a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName))) a.scrollIntoView({ block: 'nearest' }); })()` }).catch(() => {});
+    broadcast(status());
+  }).catch((e) => log('resize error', e.message));
+}
+
+// ---------------------------------------------------------------- input from viewer
+async function handleViewerMessage(ws, msg) {
+  if (msg.type === 'ack') return ackFrame(msg.sessionId);
+  if (msg.type === 'resize') return requestResize(msg.width, msg.height, msg.dpr);
+  if (!current) return;
+  const s = current.session;
+  switch (msg.type) {
+    case 'mouse':
+      lastHumanInput = Date.now();
+      return s.send('Input.dispatchMouseEvent', msg.event);
+    case 'key': {
+      lastHumanInput = Date.now();
+      const e = msg.event;
+      await s.send('Input.dispatchKeyEvent', e);
+      // Copy/cut (Ctrl or ⌘ + C/X) -> send the remote selection back so the viewer can put it on the local clipboard.
+      if (e.type !== 'keyUp' && (e.modifiers & 6) && /^[cx]$/i.test(e.key)) {
+        const r = await s.send('Runtime.evaluate', { returnByValue: true, expression:
+          `(() => { const a = document.activeElement; if (a && typeof a.selectionStart === 'number' && a.type !== 'password') return a.value.slice(a.selectionStart, a.selectionEnd); return String(getSelection()); })()` }).catch(() => null);
+        const text = r && r.result && r.result.value;
+        if (text && ws.readyState === 1) ws.send(JSON.stringify({ type: 'clipboard', text }));
+      }
+      return;
+    }
+    case 'text':
+      lastHumanInput = Date.now();
+      if (msg.text) return s.send('Input.insertText', { text: msg.text });
+      return;
+    case 'switchTab': {
+      const p = pageById(String(msg.id || ''));
+      if (p) await attachTo(p);
+      lastTabsJson = ''; // always answer with the list, so a viewer that asked for an unknown id corrects its URL
+      return pushTabs();
+    }
+    case 'closeTab': {
+      const p = pageById(String(msg.id || ''));
+      if (p) await p.close().catch((e) => log('close error', e.message)); // 'close' handler does fallback + push
+      return;
+    }
+    case 'navigate': {
+      let u = String(msg.url || '').trim();
+      if (!u) return;
+      if (!/^[a-z]+:/i.test(u)) u = 'https://' + u;
+      return s.send('Page.navigate', { url: u });
+    }
+    case 'history':
+      if (msg.dir === 'back') return goHistory(-1);
+      if (msg.dir === 'forward') return goHistory(+1);
+      return s.send('Page.reload', {});
+  }
+}
+
+// ---------------------------------------------------------------- CDP passthrough
+// Rewrites Chromium's ws://127.0.0.1:9222/... URLs so they point back at this proxy.
+function rewriteCdpJson(body, req, prefix) {
+  const host = req.headers.host || `127.0.0.1:${PORT}`;
+  return body
+    .replace(new RegExp(`ws://(127\\.0\\.0\\.1|localhost):${CDP_PORT}/`, 'g'), `ws://${host}${prefix}/`)
+    .replace(new RegExp(`ws=(127\\.0\\.0\\.1|localhost):${CDP_PORT}/`, 'g'), `ws=${host}${prefix}/`);
+}
+
+function proxyCdpHttp(req, res, upstreamPath, prefix) {
+  const up = http.request({
+    host: '127.0.0.1', port: CDP_PORT, method: req.method, path: upstreamPath,
+    headers: { host: `127.0.0.1:${CDP_PORT}` },
+  }, (ur) => {
+    const chunks = [];
+    ur.on('data', (c) => chunks.push(c));
+    ur.on('end', () => {
+      let body = Buffer.concat(chunks).toString('utf8');
+      if (/json/.test(ur.headers['content-type'] || '')) body = rewriteCdpJson(body, req, prefix);
+      res.writeHead(ur.statusCode, { 'content-type': ur.headers['content-type'] || 'application/json' });
+      res.end(body);
+    });
+  });
+  up.on('error', (e) => { res.writeHead(502); res.end('cdp upstream error: ' + e.message); });
+  req.pipe(up);
+}
+
+function proxyCdpUpgrade(req, socket, head, upstreamPath) {
+  const up = net.connect(CDP_PORT, '127.0.0.1', () => {
+    // Re-issue the upgrade request with a localhost Host and no Origin (Chromium's origin check).
+    const lines = [`GET ${upstreamPath} HTTP/1.1`];
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      const k = req.rawHeaders[i], lk = k.toLowerCase();
+      if (lk === 'host' || lk === 'origin' || lk === 'x-poc-token' || lk === 'authorization') continue;
+      lines.push(`${k}: ${req.rawHeaders[i + 1]}`);
+    }
+    lines.push(`Host: 127.0.0.1:${CDP_PORT}`);
+    up.write(lines.join('\r\n') + '\r\n\r\n');
+    if (head && head.length) up.write(head);
+    up.pipe(socket);
+    socket.pipe(up);
+    agentConns++;
+    broadcast(status());
+  });
+  let counted = false;
+  up.once('connect', () => { counted = true; });
+  const done = () => {
+    if (counted) { counted = false; agentConns--; broadcast(status()); }
+    socket.destroy(); up.destroy();
+  };
+  up.on('error', done); socket.on('error', done);
+  up.on('close', done); socket.on('close', done);
+}
+
+// Maps an incoming path to an upstream CDP path, or null if not a CDP path.
+// Accepted forms: /cdp/<token>/json/..., /cdp/<token>/devtools/... (token in path),
+// or /json/..., /devtools/... with token in ?token=, X-Poc-Token or Authorization: Bearer.
+function cdpRoute(req, url) {
+  const m = url.pathname.match(/^\/cdp\/([^/]+)(\/(?:json|devtools)(?:\/.*)?)$/);
+  if (m) {
+    if (decodeURIComponent(m[1]) !== TOKEN) return { denied: true };
+    return { upstream: m[2] + stripToken(url.search), prefix: `/cdp/${m[1]}` };
+  }
+  if (/^\/(json|devtools)(\/|$)/.test(url.pathname)) {
+    if (!tokenOk(req, url)) return { denied: true };
+    return { upstream: url.pathname + stripToken(url.search), prefix: '' };
+  }
+  return null;
+}
+function stripToken(search) {
+  const sp = new URLSearchParams(search);
+  sp.delete('token');
+  const s = sp.toString();
+  return s ? '?' + s : '';
+}
+
+// ---------------------------------------------------------------- HTTP server
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml' };
+function serveFile(res, file, extraHeaders = {}) {
+  fs.readFile(file, (err, data) => {
+    if (err) { res.writeHead(404); return res.end('not found'); }
+    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store', ...extraHeaders });
+    res.end(data);
+  });
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const cdp = cdpRoute(req, url);
+  if (cdp) {
+    if (cdp.denied) { res.writeHead(401); return res.end('bad token'); }
+    return proxyCdpHttp(req, res, cdp.upstream, cdp.prefix);
+  }
+  if (url.pathname === '/testpage') return serveFile(res, path.join(PUBLIC_DIR, 'testpage.html'));
+  if (url.pathname === '/testpage2') return serveFile(res, path.join(PUBLIC_DIR, 'testpage2.html'));
+  if (url.pathname === '/healthz' || url.pathname === '/readyz') { res.writeHead(200); return res.end('ok'); }
+  if (url.pathname === '/') {
+    if (!tokenOk(req, url)) { res.writeHead(401, { 'content-type': 'text/plain' }); return res.end('token required: /?token=...'); }
+    return serveFile(res, path.join(PUBLIC_DIR, 'viewer.html'), { 'referrer-policy': 'no-referrer' });
+  }
+  // Static viewer assets (no secrets in them) — /static/<file>
+  const sm = url.pathname.match(/^\/static\/([\w.-]+)$/);
+  if (sm) return serveFile(res, path.join(PUBLIC_DIR, sm[1]));
+  res.writeHead(404); res.end('not found');
+});
+
+const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+server.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url, 'http://x');
+  const cdp = cdpRoute(req, url);
+  if (cdp) {
+    if (cdp.denied) { socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n'); return; }
+    return proxyCdpUpgrade(req, socket, head, cdp.upstream);
+  }
+  if (url.pathname === '/ws') {
+    if (!tokenOk(req, url)) { socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n'); return; }
+    return wss.handleUpgrade(req, socket, head, (ws) => onViewer(ws));
+  }
+  socket.destroy();
+});
+
+function onViewer(ws) {
+  viewers.add(ws);
+  log('viewer connected, total', viewers.size);
+  ws.send(JSON.stringify(status()));
+  tabList().then((tabs) => ws.readyState === 1 && ws.send(JSON.stringify({ type: 'tabs', tabs }))).catch(() => {});
+  refreshNav().then(() => ws.readyState === 1 && ws.send(JSON.stringify(status())));
+  if (!screencastOn && current) startScreencast().catch((e) => log('screencast error', e.message));
+  ws.on('message', (data, isBinary) => {
+    if (isBinary) return;
+    let msg;
+    try { msg = JSON.parse(data.toString()); } catch { return; }
+    Promise.resolve(handleViewerMessage(ws, msg)).catch((e) => log('input error', msg.type, e.message));
+  });
+  ws.on('close', () => {
+    viewers.delete(ws);
+    log('viewer disconnected, total', viewers.size);
+    if (!viewers.size) stopScreencast();
+  });
+}
+
+// ---------------------------------------------------------------- main
+async function main() {
+  await new Promise((r) => server.listen(PORT, HOST, r));
+  log(`listening on http://${HOST}:${PORT}`);
+  const saved = loadState();
+  if (saved) nextTabId = saved.nextSeq;
+  log(saved ? `state: ${saved.tabs.length} saved tabs, nextSeq=${saved.nextSeq}, active=${saved.activeId}` : 'state: none (first run)');
+  launchChromium(!!(saved && saved.tabs.length));
+  const ver = await waitForCdp();
+  log('chromium up:', ver.Browser);
+  browser = await chromium.connectOverCDP(`http://127.0.0.1:${CDP_PORT}`);
+  browser.on('disconnected', () => { shuttingDown = true; });
+  context = browser.contexts()[0];
+  // Follow pages: the viewer shows the most recently opened page; when it closes, fall back.
+  context.on('page', (p) => {
+    if (restoring) return; // restoreTabs() registers its own pages with their saved ids
+    registerPage(p);
+    attachTo(p); // follow-newest
+    pushTabs();
+  });
+  if (saved && saved.tabs.length) {
+    await restoreTabs(saved);
+  } else {
+    for (const p of context.pages()) registerPage(p);
+    const page = context.pages()[0] || (await context.newPage());
+    await attachTo(page);
+    saveStateNow();
+  }
+  log('ready. viewer: http://<host>:' + PORT + '/?token=<POC_TOKEN>');
+}
+
+// Restore saved tabs with their SAME ids. Pages Chromium already restored from its profile are matched by URL first
+// (exact, then ignoring #hash / trailing slash); remaining saved tabs reuse unmatched pages (navigated) or get a new
+// page. Unmatched leftover pages (e.g. a tab closed in our registry that Chromium still remembers) are closed, so
+// closed tabs never resurrect. Then the saved active tab becomes the view.
+async function restoreTabs(saved) {
+  restoring = true;
+  try {
+    const norm = (u) => { try { const x = new URL(u); x.hash = ''; return x.href.replace(/\/$/, ''); } catch { return u; } };
+    // give Chromium's session restore a moment to create its pages
+    let prev = -1;
+    for (let i = 0; i < 15 && context.pages().length !== prev; i++) { prev = context.pages().length; await new Promise((r) => setTimeout(r, 200)); }
+    const existing = context.pages().filter((p) => !p.isClosed());
+    const claimed = new Map(); // saved id -> page
+    const used = new Set();
+    for (const pass of [(a, b) => a === b, (a, b) => norm(a) === norm(b)]) {
+      for (const t of saved.tabs) {
+        if (claimed.has(t.id)) continue;
+        const p = existing.find((x) => !used.has(x) && pass(x.url(), t.url));
+        if (p) { claimed.set(t.id, p); used.add(p); }
+      }
+    }
+    const spare = existing.filter((p) => !used.has(p));
+    const matched = claimed.size;
+    let reused = 0, opened = 0;
+    for (const t of saved.tabs) {
+      if (claimed.has(t.id)) continue;
+      let p = spare.shift();
+      if (p) reused++; else { p = await context.newPage(); opened++; }
+      claimed.set(t.id, p);
+      await p.goto(t.url, { waitUntil: 'commit', timeout: 15000 }).catch((e) => log('restore: navigation failed', t.id, e.message));
+    }
+    for (const p of spare) await p.close().catch(() => {}); // not in the registry -> must not resurrect
+    nextTabId = Math.max(nextTabId, saved.nextSeq);
+    for (const t of saved.tabs) { const p = claimed.get(t.id); registerPage(p, t.id); if (t.title) titleCache.set(p, t.title); }
+    log(`restore: ${saved.tabs.length} tabs (${matched} matched Chromium-restored pages by URL, ${reused} reused, ${opened} opened, ${spare.length} extra closed), nextSeq=${nextTabId}`);
+    const active = claimed.get(saved.activeId) || claimed.get(saved.tabs[saved.tabs.length - 1].id);
+    restoring = false;
+    await attachTo(active);
+  } finally {
+    restoring = false;
+  }
+  saveStateNow();
+  pushTabs();
+}
+
+function onPageClosed(p) {
+  if (shuttingDown || !current || current.page !== p) return;
+  current = null;
+  screencastOn = false;
+  const rest = context.pages().filter((x) => x !== p && !x.isClosed());
+  if (rest.length) attachTo(rest[rest.length - 1]);
+  else context.newPage().catch(() => {}); // 'page' event attaches it
+}
+
+// Graceful stop (run.sh stop sends SIGTERM): persist the registry FIRST, then stop Chromium and wait for it to exit
+// (so the profile lock and port 9222 are free for the next start). Page "close" events fired while Chromium goes
+// down are ignored (shuttingDown), so the saved tabs survive the restart.
+function shutdown(sig) {
+  if (shuttingDown) return;
+  try { saveStateNow(); } catch (e) { log('state save error', e.message); }
+  shuttingDown = true;
+  log(`${sig}: state saved, stopping chromium`);
+  const done = () => process.exit(0);
+  if (!chromeProc || chromeProc.exitCode !== null) return done();
+  chromeProc.once('exit', done);
+  chromeProc.kill('SIGTERM');
+  setTimeout(() => { try { chromeProc.kill('SIGKILL'); } catch {} done(); }, 5000).unref();
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+main().catch((e) => { console.error(e); chromeProc && chromeProc.kill(); process.exit(1); });

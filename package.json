@@ -1,0 +1,21 @@
+{
+  "name": "cdp-agent-browser-poc",
+  "version": "1.0.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "verify": "node verify.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "CDP-based AI agent browser with human takeover viewer (PoC)",
+  "dependencies": {
+    "playwright-core": "^1.65.1",
+    "ws": "^8.23.0"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  }
+}

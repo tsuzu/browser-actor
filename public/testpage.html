@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PoC Test Page</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font: 16px/1.4 system-ui, "Noto Sans CJK JP", sans-serif; margin: 0; padding: 12px; background: #f6f7f9; color: #222; }
+  #size { position: sticky; top: 0; z-index: 5; background: #1d4ed8; color: #fff; font: bold 22px/1.2 monospace; padding: 8px 12px; border-radius: 6px; }
+  section { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 10px 12px; margin: 12px 0; }
+  h2 { font-size: 16px; margin: 0 0 8px; }
+  label { display: block; margin: 6px 0 2px; font-size: 14px; color: #555; }
+  input, textarea { font-size: 18px; width: 100%; max-width: 520px; padding: 6px 8px; border: 1px solid #aaa; border-radius: 4px; }
+  textarea { height: 90px; }
+  button { font-size: 16px; padding: 8px 14px; margin: 4px 4px 4px 0; }
+  #keylog { font: 14px/1.3 monospace; white-space: pre; background: #111; color: #9f9; padding: 8px; border-radius: 4px; min-height: 9em; overflow: hidden; }
+  #lastkey { font: bold 18px monospace; }
+  .mod { display: inline-block; padding: 1px 6px; margin-right: 4px; border-radius: 3px; background: #ddd; color: #888; }
+  .mod.on { background: #16a34a; color: #fff; }
+  .tall { height: 1200px; background: linear-gradient(#fff, #c7d2fe); border-radius: 6px; padding: 8px; }
+  #out { color: #b91c1c; font-weight: bold; }
+</style>
+</head>
+<body>
+<div id="size">— x —</div>
+
+<section>
+  <h2>1. Login form</h2>
+  <form id="login" onsubmit="event.preventDefault(); document.getElementById('out').textContent = 'submitted: id=' + this.uid.value + ' pw=' + '*'.repeat(this.pw.value.length) + ' (' + this.pw.value.length + ' chars)';">
+    <label for="uid">ID</label>
+    <input id="uid" name="uid" autocomplete="username" placeholder="user id">
+    <label for="pw">Password</label>
+    <input id="pw" name="pw" type="password" autocomplete="current-password" placeholder="password">
+    <div><button type="submit" id="loginbtn">Log in</button> <span id="out"></span></div>
+  </form>
+</section>
+
+<section>
+  <h2>2. Japanese input</h2>
+  <label for="ja">日本語入力 (input)</label>
+  <input id="ja" placeholder="にほんご">
+  <label for="jata">日本語入力 (textarea)</label>
+  <textarea id="jata" placeholder="複数行のテキスト"></textarea>
+  <div>value length: <span id="jalen">0</span> / <span id="jatalen">0</span></div>
+</section>
+
+<section>
+  <h2>3. Key event logger</h2>
+  <div id="lastkey">last: (none)</div>
+  <div>
+    <span class="mod" id="m-Control">Ctrl</span><span class="mod" id="m-Alt">Alt</span><span class="mod" id="m-Meta">Meta</span><span class="mod" id="m-Shift">Shift</span>
+    <span id="selinfo"></span>
+  </div>
+  <div id="keylog"></div>
+</section>
+
+<section>
+  <h2>4. Click &amp; scroll</h2>
+  <button id="b1" onclick="this.dataset.n = (+this.dataset.n || 0) + 1; this.textContent = 'Clicked ' + this.dataset.n + 'x'">Click me</button>
+  <button ondblclick="this.textContent='Double-clicked!'">Double-click me</button>
+  <a href="#bottom">Jump to bottom</a> · <a id="page2link" href="/testpage2">Go to page 2 (Back/Forward test)</a> · <a id="newtablink" href="/testpage2?from=newtab" target="_blank">Open page 2 in a new tab</a> · <a href="https://example.com/">example.com</a>
+  <div id="clickpos">last click: —</div>
+  <div class="tall">Scroll area (1200px). Drag / wheel to scroll.</div>
+  <div id="bottom">Bottom reached ✔ <a href="#">back to top</a></div>
+</section>
+
+<script>
+  // Live viewport size
+  const sizeEl = document.getElementById('size');
+  function showSize() { sizeEl.textContent = `${window.innerWidth} x ${window.innerHeight}  (dpr ${window.devicePixelRatio})`; }
+  window.addEventListener('resize', showSize); showSize();
+
+  // Key logger
+  const log = [];
+  const keylog = document.getElementById('keylog');
+  const lastkey = document.getElementById('lastkey');
+  window.__keyEvents = [];
+  function mods(e) { return ['Control', 'Alt', 'Meta', 'Shift'].filter((m) => e.getModifierState(m)); }
+  function record(e) {
+    const m = mods(e);
+    for (const k of ['Control', 'Alt', 'Meta', 'Shift']) document.getElementById('m-' + k).classList.toggle('on', m.includes(k));
+    const line = `${e.type.padEnd(7)} key=${JSON.stringify(e.key)} code=${e.code} keyCode=${e.keyCode} mods=[${m.join('+')}]`;
+    window.__keyEvents.push({ type: e.type, key: e.key, code: e.code, keyCode: e.keyCode, mods: m });
+    if (e.type === 'keydown') lastkey.textContent = `last: key=${JSON.stringify(e.key)} code=${e.code} mods=${m.join('+') || '-'}`;
+    log.unshift(line); log.length = Math.min(log.length, 10);
+    keylog.textContent = log.join('\n');
+  }
+  window.addEventListener('keydown', record, true);
+  window.addEventListener('keyup', record, true);
+  window.addEventListener('input', (e) => {
+    const line = `input   type=${e.inputType} data=${JSON.stringify(e.data)} target=#${e.target.id}`;
+    window.__keyEvents.push({ type: 'input', inputType: e.inputType, data: e.data, target: e.target.id });
+    log.unshift(line); log.length = Math.min(log.length, 10);
+    keylog.textContent = log.join('\n');
+    document.getElementById('jalen').textContent = document.getElementById('ja').value.length;
+    document.getElementById('jatalen').textContent = document.getElementById('jata').value.length;
+  }, true);
+  document.addEventListener('selectionchange', () => {
+    const a = document.activeElement;
+    if (a && 'selectionStart' in a && a.value != null) {
+      document.getElementById('selinfo').textContent = ` selection in #${a.id}: ${a.selectionStart}-${a.selectionEnd} of ${a.value.length}`;
+    }
+  });
+  document.addEventListener('click', (e) => { document.getElementById('clickpos').textContent = `last click: ${e.clientX},${e.clientY} on <${e.target.tagName.toLowerCase()}${e.target.id ? '#' + e.target.id : ''}>`; });
+</script>
+</body>
+</html>

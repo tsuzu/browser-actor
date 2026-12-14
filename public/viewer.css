@@ -1,0 +1,85 @@
+html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #000; overscroll-behavior: none; }
+body { position: fixed; inset: 0; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+#app { position: absolute; left: 0; top: 0; width: 100vw; height: 100dvh; display: flex; flex-direction: column;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); box-sizing: border-box; }
+#toolbar { flex: 0 0 auto; min-height: 30px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 2px 6px;
+  box-sizing: border-box; width: 100%; max-width: 100%; overflow: hidden;
+  background: #1f2937; color: #e5e7eb; font: 13px/1 -apple-system, system-ui, sans-serif; }
+#toolbar > * { flex: 0 0 auto; }
+#toolbar .brk { display: none; }
+#toolbar button { font-size: 16px; line-height: 1; padding: 3px 8px; background: #374151; color: #fff; border: 0; border-radius: 4px; }
+#toolbar button.on { background: #2563eb; }
+/* URL: takes the remaining width, truncates with ellipsis, never narrower than a usable tap target. */
+#toolbar #url { flex: 1 1 120px; min-width: 80px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #cbd5e1;
+  cursor: pointer; padding: 6px 4px; margin: -4px 0; }
+/* Secondary badges may shrink (ellipsis) before the URL loses its minimum width. */
+#toolbar .badge { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.badge { padding: 2px 6px; border-radius: 4px; background: #374151; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* Narrow (iPhone portrait): two rows. Row 1 = all action controls, row 2 = mode · URL · size. No feature dropped. */
+@media (max-width: 640px) {
+  #toolbar { gap: 4px; padding: 3px 4px; }
+  #toolbar > * { order: 1; }
+  #toolbar .brk { display: block; order: 1; flex: 0 0 100%; height: 0; }
+  #toolbar #mode, #toolbar #url, #toolbar #size { order: 2; }
+  #toolbar #url { flex: 1 1 0; }
+  #toolbar .dot { margin-left: auto; }
+  #toolbar #size { max-width: 34%; }
+  #toolbar #mode { max-width: 26%; }
+}
+@media (pointer: coarse) {
+  #toolbar button { min-height: 32px; min-width: 34px; padding: 4px 8px; }
+  #scale { min-height: 32px; }
+}
+.badge.agent { background: #7c3aed; } .badge.human { background: #059669; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: #ef4444; flex: 0 0 auto; }
+.dot.ok { background: #22c55e; }
+#keys { flex: 0 0 auto; display: flex; gap: 3px; padding: 3px; background: #111827; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+#keys[hidden] { display: none; }
+#keys button { flex: 0 0 auto; font: 14px/1 -apple-system, system-ui, sans-serif; padding: 7px 9px; background: #374151; color: #fff; border: 0; border-radius: 4px; }
+#keys button.latched { background: #f59e0b; color: #000; }
+#stage { position: relative; flex: 1 1 auto; overflow: hidden; touch-action: none; }
+/* CSS size is set from JS: remote viewport (CSS px) x scale, anchored top-left -> no distortion, exact mapping. */
+#screen { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+#overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #9ca3af;
+  font: 16px -apple-system, system-ui, sans-serif; pointer-events: none; }
+#overlay.hidden { display: none; }
+/* Must stay focusable & "visible" for iOS to show the keyboard; font-size 16px prevents focus zoom. */
+/* Fixed size (never resized during composition, which can reset IMEs); invisible and behind the canvas normally. */
+#ime { position: absolute; left: 0; bottom: 0; width: 200px; height: 30px; opacity: 0.01; font: 16px/28px -apple-system, system-ui, sans-serif;
+  padding: 0 4px; border: 0; margin: 0; resize: none; overflow: hidden; white-space: pre; color: transparent; background: transparent;
+  caret-color: transparent; outline: none; z-index: -1; pointer-events: none; box-sizing: border-box; }
+/* Composition preview: show the marked (unconverted) text while the IME composes, since the remote shows nothing yet. */
+#ime.composing { opacity: 1; z-index: 20; color: #111; background: #fffbe6; border: 1px solid #f59e0b; border-radius: 4px;
+  box-shadow: 0 2px 8px rgba(0,0,0,.4); caret-color: #111; }
+#toolbar button[hidden] { display: none; }
+/* Paste target: the capture field made visible and long-pressable when programmatic clipboard read is unavailable. */
+#ime { -webkit-touch-callout: default; -webkit-user-select: text; user-select: text; }
+#ime::placeholder { color: transparent; }
+#ime.pastetarget { opacity: 1; z-index: 20; pointer-events: auto; left: 50% !important; top: calc(var(--stage-top, 0px) + 12px) !important; bottom: auto !important;
+  transform: translateX(-50%); width: min(320px, 90vw); height: 44px; line-height: 42px; font-size: 16px; color: #111;
+  background: #fff; border: 2px dashed #2563eb; border-radius: 6px; caret-color: #111; }
+#ime.pastetarget::placeholder { color: #6b7280; }
+/* Non-blocking hint (never intercepts input). */
+#hint { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); max-width: min(520px, 92%); z-index: 30;
+  background: rgba(17,24,39,.92); color: #f9fafb; font: 14px/1.35 -apple-system, system-ui, sans-serif; padding: 8px 12px;
+  border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,.5); pointer-events: none; text-align: center; }
+#hint[hidden] { display: none; }
+#toolbar button:disabled { opacity: .35; }
+#scale { font-size: 13px; background: #374151; color: #fff; border: 0; border-radius: 4px; padding: 2px; }
+/* Tab strip: horizontally scrollable chips under the toolbar. Only the strip scrolls, never the page. */
+#tabs { flex: 0 0 auto; display: flex; gap: 4px; padding: 3px 4px; width: 100%; max-width: 100%; box-sizing: border-box;
+  overflow-x: auto; overflow-y: hidden; background: #111827; scrollbar-width: thin; -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain; touch-action: pan-x; }
+#tabs:empty { display: none; }
+#tabs .tab { flex: 0 0 auto; display: flex; align-items: center; gap: 2px; min-width: 64px; max-width: 200px; box-sizing: border-box;
+  padding: 2px 2px 2px 8px; border-radius: 6px; background: #374151; color: #e5e7eb; border: 1px solid transparent; cursor: pointer;
+  font: 12px/1.25 -apple-system, system-ui, sans-serif; }
+#tabs .tab.active { background: #2563eb; color: #fff; border-color: #93c5fd; }
+#tabs .t-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
+#tabs .t-title, #tabs .t-url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#tabs .t-url { font-size: 10px; opacity: .7; }
+#tabs .t-close { flex: 0 0 auto; width: 24px; height: 24px; border: 0; border-radius: 4px; background: transparent; color: inherit;
+  font-size: 16px; line-height: 1; padding: 0; cursor: pointer; }
+#tabs .t-close:hover { background: rgba(255,255,255,.15); }
+@media (max-width: 640px) { #tabs .tab { max-width: 150px; } }
+@media (pointer: coarse) { #tabs .t-close { width: 30px; height: 30px; } }

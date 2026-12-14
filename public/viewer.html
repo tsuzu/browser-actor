@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="AgentBrowser">
+<meta name="referrer" content="no-referrer">
+<title>Agent Browser Viewer</title>
+<link rel="stylesheet" href="/static/viewer.css">
+</head>
+<body>
+<div id="app">
+  <div id="toolbar">
+    <button id="kbd" title="Show/hide keyboard (IME capture field)">⌨</button>
+    <button id="paste" title="Paste clipboard text into the remote page">📋</button>
+    <button id="back" title="Back (remote page history)" disabled>◀</button>
+    <button id="fwd" title="Forward (remote page history)" disabled>▶</button>
+    <span id="mode" class="badge" title="agent / human indicator">—</span>
+    <span id="url" title="Tap to navigate">—</span>
+    <span id="size" class="badge">—</span>
+    <select id="scale" title="Scale (remote CSS viewport = client size / scale)">
+      <option value="fit">Fit</option><option value="0.5">50%</option><option value="0.75">75%</option>
+      <option value="1" selected>100%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option>
+    </select>
+    <button id="fs" title="Fullscreen">⛶</button>
+    <span id="conn" class="dot" title="connection"></span>
+    <span class="brk" aria-hidden="true"></span>
+  </div>
+  <div id="tabs" role="tablist" aria-label="Tabs in the shared browser"></div>
+  <div id="keys" hidden>
+    <button data-key="Escape">Esc</button><button data-key="Tab">Tab</button>
+    <button data-mod="Control" class="mod">Ctrl</button><button data-mod="Alt" class="mod">Alt</button><button data-mod="Meta" class="mod">⌘</button><button data-mod="Shift" class="mod">⇧</button>
+    <button data-key="ArrowLeft">←</button><button data-key="ArrowUp">↑</button><button data-key="ArrowDown">↓</button><button data-key="ArrowRight">→</button>
+    <button data-key="Home">Home</button><button data-key="End">End</button><button data-key="PageUp">PgUp</button><button data-key="PageDown">PgDn</button>
+    <button data-key="Backspace">⌫</button><button data-key="Delete">Del</button><button data-key="Enter">⏎</button>
+  </div>
+  <div id="stage">
+    <canvas id="screen"></canvas>
+    <div id="overlay">connecting…</div>
+    <div id="hint" role="status" aria-live="polite" hidden></div>
+  </div>
+  <!-- IME capture field: Safari composes Japanese here; only committed text is sent. -->
+  <textarea id="ime" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="keyboard input" placeholder="Long-press here → Paste (or ⌘V)"></textarea>
+</div>
+<script src="/static/keymap.js"></script>
+<script src="/static/viewer.js"></script>
+</body>
+</html>
