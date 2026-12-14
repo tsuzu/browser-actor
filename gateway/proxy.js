@@ -65,14 +65,16 @@ server.on('upgrade', (req, socket, head) => {
 // actor so the unlocked browser state moves to the snapshot store and the
 // worker is freed. Resume is automatic on the next request via the router.
 let suspending = false;
+let suspendedAt = 0;
 setInterval(async () => {
   if (!SUSPEND_HOOK || suspending) return;
   if (Date.now() - lastActivity < IDLE_SUSPEND_MS) return;
+  if (suspendedAt > lastActivity) return; // already suspended; wait for activity
   suspending = true;
   try {
     const r = await fetch(SUSPEND_HOOK, { method: 'POST' });
     log('idle suspend hook ->', r.status);
-    if (r.ok) lastActivity = Date.now(); // re-arm; next request resumes via router
+    if (r.ok) suspendedAt = Date.now(); // next request resumes via router
   } catch (e) { log('idle suspend hook error', e.message); }
   suspending = false;
 }, 60000).unref();
