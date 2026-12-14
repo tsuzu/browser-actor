@@ -97,7 +97,8 @@ async function listExtensions() {
     } catch (e) { log('extension manifest error', extId, e.message); }
     out.push(info);
   }
-  return out;
+  // Component extensions (Gemini in Chrome etc.) have no popup/options.
+  return out.filter((e) => e.popup || e.options);
 }
 async function openExtensionPage(url) {
   if (!/^chrome-extension:\/\/[a-p]{32}\//.test(url)) throw new Error('bad extension url');
