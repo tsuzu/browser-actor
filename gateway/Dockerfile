@@ -11,6 +11,7 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-cert
  && rm -rf /var/lib/apt/lists/* /tmp/kubectl-ate.sha256
 WORKDIR /app
 COPY proxy.js suspend.js ./
+COPY public ./public
 ENV PORT=8080
 EXPOSE 8080
 CMD ["node", "proxy.js"]

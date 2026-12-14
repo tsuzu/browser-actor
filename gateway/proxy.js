@@ -31,8 +31,31 @@ function tlsOpts() {
   };
 }
 
+// Viewer UI is served from the gateway so UI updates don't require a new
+// actor image/template (which would lose the browser profile). Everything
+// else (WS, CDP passthrough) is proxied to the actor.
+const path = require('path');
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
+function serveStatic(req, res) {
+  const url = new URL(req.url, 'http://x');
+  let file = null;
+  if (url.pathname === '/') file = 'viewer.html';
+  else {
+    const m = url.pathname.match(/^\/static\/([\w.-]+)$/);
+    if (m) file = m[1];
+  }
+  if (!file) return false;
+  fs.readFile(path.join(__dirname, 'public', file), (err, data) => {
+    if (err) { res.writeHead(404); return res.end('not found'); }
+    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+    res.end(data);
+  });
+  return true;
+}
+
 const server = http.createServer((req, res) => {
   if (req.url === '/healthz') { res.writeHead(200); return res.end('ok'); }
+  if (serveStatic(req, res)) return;
   lastActivity = Date.now();
   const headers = { ...req.headers, 'ate-target-actor': TARGET, host: ROUTER_HOST };
   delete headers['x-forwarded-for'];
