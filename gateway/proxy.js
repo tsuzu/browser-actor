@@ -111,6 +111,11 @@ async function openExtensionPage(url) {
 }
 async function handleApi(req, res) {
   const url = new URL(req.url, 'http://x');
+  if (url.pathname === '/api/activity' && req.method === 'GET') {
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    res.end(JSON.stringify({ lastActivity }));
+    return true;
+  }
   if (url.pathname === '/api/extensions' && req.method === 'GET') {
     lastActivity = Date.now();
     try {

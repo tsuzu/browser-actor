@@ -10,7 +10,7 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-cert
  && apt-get purge -y -qq curl && apt-get autoremove -y -qq \
  && rm -rf /var/lib/apt/lists/* /tmp/kubectl-ate.sha256
 WORKDIR /app
-COPY proxy.js suspend.js ./
+COPY proxy.js suspend.js wake.js ./
 COPY public ./public
 ENV PORT=8080
 EXPOSE 8080
