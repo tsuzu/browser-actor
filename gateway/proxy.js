@@ -137,10 +137,34 @@ async function handleApi(req, res) {
   return false;
 }
 
+// Pre-resume: the router auto-resumes on request but cancels the restore
+// when its 30s request timeout fires, so a slow snapshot download on a cold
+// worker never completes and the viewer reconnects forever. Resume through
+// the ate API (sidecar hook) before proxying instead.
+const RESUME_HOOK = process.env.RESUME_HOOK || (SUSPEND_HOOK ? SUSPEND_HOOK.replace(/\/suspend$/, '/resume') : '');
+let resumePromise = null;
+let lastResumeOk = 0;
+async function ensureResumed() {
+  if (!RESUME_HOOK) return;
+  if (Date.now() - lastResumeOk < 30000) return;
+  if (!resumePromise) {
+    resumePromise = (async () => {
+      const t0 = Date.now();
+      try {
+        const r = await fetch(RESUME_HOOK, { method: 'POST', signal: AbortSignal.timeout(290000) });
+        log('pre-resume ->', r.status, `${Date.now() - t0}ms`);
+        if (r.ok) lastResumeOk = Date.now();
+      } catch (e) { log('pre-resume error', e.message); }
+    })().finally(() => { resumePromise = null; });
+  }
+  await resumePromise;
+}
+
 const server = http.createServer(async (req, res) => {
   if (req.url === '/healthz') { res.writeHead(200); return res.end('ok'); }
   if (serveStatic(req, res)) return;
   if (await handleApi(req, res)) return;
+  await ensureResumed();
   lastActivity = Date.now();
   const headers = { ...req.headers, 'ate-target-actor': TARGET, host: ROUTER_HOST };
   delete headers['x-forwarded-for'];
@@ -152,8 +176,9 @@ const server = http.createServer(async (req, res) => {
   req.pipe(up);
 });
 
-server.on('upgrade', (req, socket, head) => {
+server.on('upgrade', async (req, socket, head) => {
   lastActivity = Date.now();
+  await ensureResumed();
   const up = tls.connect(tlsOpts(), () => {
     const headers = { ...req.headers, 'ate-target-actor': TARGET, host: ROUTER_HOST };
     let raw = `${req.method} ${req.url} HTTP/1.1\r\n`;
@@ -182,7 +207,7 @@ setInterval(async () => {
   try {
     const r = await fetch(SUSPEND_HOOK, { method: 'POST' });
     log('idle suspend hook ->', r.status);
-    if (r.ok) suspendedAt = Date.now(); // next request resumes via router
+    if (r.ok) { suspendedAt = Date.now(); lastResumeOk = 0; }
   } catch (e) { log('idle suspend hook error', e.message); }
   suspending = false;
 }, 60000).unref();
