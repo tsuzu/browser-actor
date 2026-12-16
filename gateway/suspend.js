@@ -58,8 +58,17 @@ http.createServer(async (req, res) => {
   if (req.method !== 'POST') { res.writeHead(405); return res.end(); }
   const path = new URL(req.url, 'http://x').pathname;
   if (path === '/suspend') {
-    const r = await ate(['suspend', 'actor', actor, '-a', atespace, '--mode', 'sync']);
-    log('suspend', TARGET, r.ok ? 'ok' : `failed: ${r.stderr.trim()}`);
+    // Retry: a suspend RPC erroring after checkpoint leaves the actor in
+    // SUSPENDING with no self-recovery; re-issuing suspend unsticks it.
+    let r = { ok: false, stderr: 'not attempted' };
+    const deadline = Date.now() + 280000;
+    for (;;) {
+      if ((await actorState()) === 'ACTOR_STATE_SUSPENDED') { r = { ok: true, stdout: 'already suspended' }; break; }
+      r = await ate(['suspend', 'actor', actor, '-a', atespace, '--mode', 'sync']);
+      log('suspend', TARGET, r.ok ? 'ok' : `failed: ${r.stderr.trim()}`);
+      if (r.ok || Date.now() > deadline) break;
+      await sleep(10000);
+    }
     res.writeHead(r.ok ? 200 : 500, { 'content-type': 'text/plain' });
     return res.end(r.ok ? r.stdout : r.stderr);
   }

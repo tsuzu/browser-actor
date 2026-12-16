@@ -24,11 +24,40 @@ function ate(args, timeout = 300000) {
   });
 }
 
+async function actorState() {
+  const r = await ate(['get', 'actor', actor, '-a', atespace, '-o', 'json'], 30000);
+  if (!r.ok) return null;
+  try { return JSON.parse(r.stdout).status.state; } catch { return null; }
+}
+
+// A suspend RPC that errors after the checkpoint (observed 2026-12-15/16:
+// atelet connection reset) leaves the actor in ACTOR_STATE_SUSPENDING with
+// no workflow to finish the transition; resume/revert are then rejected.
+// Re-issuing suspend is what unsticks it, so retry until the target state.
+async function driveTo(targetState, verb, args) {
+  const deadline = Date.now() + 600000;
+  for (;;) {
+    const state = await actorState();
+    if (state === targetState) return { ok: true };
+    const r = await ate(args);
+    log(verb, r.ok ? 'ok' : `failed (state=${state}): ${r.stderr.trim()}`);
+    if (r.ok) {
+      // Verify the transition actually landed before returning.
+      for (let i = 0; i < 20; i++) {
+        if ((await actorState()) === targetState) return { ok: true };
+        await sleep(3000);
+      }
+    }
+    if (Date.now() > deadline) return { ok: false, stderr: `timeout driving to ${targetState} (state=${state})` };
+    await sleep(10000);
+  }
+}
+
 (async () => {
   const t0 = Date.now();
-  const r = await ate(['resume', 'actor', actor, '-a', atespace]);
-  log('resume', r.ok ? `ok ${Date.now() - t0}ms` : `failed: ${r.stderr.trim()}`);
-  if (!r.ok && !/already|running/i.test(r.stderr)) process.exit(1);
+  const r = await driveTo('ACTOR_STATE_RUNNING', 'resume', ['resume', 'actor', actor, '-a', atespace]);
+  log('resume done', r.ok ? `${Date.now() - t0}ms` : `failed: ${r.stderr}`);
+  if (!r.ok) process.exit(1);
   await sleep(AWAKE_MS);
   try {
     const a = await (await fetch(ACTIVITY_URL, { signal: AbortSignal.timeout(10000) })).json();
@@ -37,7 +66,7 @@ function ate(args, timeout = 300000) {
       return;
     }
   } catch (e) { log('activity check failed, suspending anyway:', e.message); }
-  const s = await ate(['suspend', 'actor', actor, '-a', atespace, '--mode', 'sync']);
-  log('suspend', s.ok ? 'ok' : `failed: ${s.stderr.trim()}`);
+  const s = await driveTo('ACTOR_STATE_SUSPENDED', 'suspend', ['suspend', 'actor', actor, '-a', atespace, '--mode', 'sync']);
+  log('suspend done', s.ok ? 'ok' : `failed: ${s.stderr}`);
   if (!s.ok) process.exit(1);
 })().catch((e) => { log('wake error', e.message); process.exit(1); });
