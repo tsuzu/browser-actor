@@ -1,6 +1,10 @@
 metadata:
   atespace: browser
-  name: browser-v1
+  # v2: memory 3Gi -> 6Gi after two OOM crashes on 2026-12-18. Templates are
+  # immutable; repoint the suspended actor with
+  # `kubectl-ate update actor main -a browser --template browser-v2`
+  # (keeps the durableDir profile, cold-boots, 1Password needs re-unlock).
+  name: browser-v2
 workerSelector:
   matchLabels:
     workload: browser
@@ -17,7 +21,7 @@ containers:
 resources:
   limits:
     cpuMillicores: 1500
-    memoryBytes: 3221225472
+    memoryBytes: 6442450944
 snapshotConfig:
   preferredFidelity: SNAPSHOT_FIDELITY_MEMORY
 volumes:
