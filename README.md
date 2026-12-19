@@ -15,3 +15,21 @@ Agent Substrate (ate) actor image, plus the mTLS gateway proxy that fronts it.
 
 Deployment manifests live in the home cluster GitOps repo (k8s-manifests,
 `apps/browser`).
+
+## Crash recovery (no manual revert)
+
+If the actor lands in `ACTOR_STATE_CRASHED` (worker/substrate rollout,
+OOM, ...), resume alone is rejected — it must first `revert` to the latest
+snapshot. That is automated in three places, all sharing
+`gateway/actor.js`: gateway pre-resume on user access, the hourly wake
+job, and a watchdog in the lifecycle sidecar (checks every minute,
+recovery attempts rate-limited to one per 10 minutes). State since the
+last snapshot is lost on revert; files under `/data` in the snapshot are
+kept.
+
+The gateway also terminates the client connection after any non-101
+upgrade response: a detached upgrade socket left open gets pooled by
+oauth2-proxy as a healthy keep-alive connection, and later requests
+reused on it bypass the `ate-target-actor` injection and 404 forever.
+
+Tests: `cd gateway && node --test`.

@@ -149,9 +149,14 @@ async function handleApi(req, res) {
 const RESUME_HOOK = process.env.RESUME_HOOK || (SUSPEND_HOOK ? SUSPEND_HOOK.replace(/\/suspend$/, '/resume') : '');
 let resumePromise = null;
 let lastResumeOk = 0;
+// Returns true when the actor is (believed) RUNNING. The resume hook also
+// reverts a CRASHED actor to its latest snapshot, so a user access is
+// itself a recovery trigger. On failure the caller answers 503 instead of
+// proxying into the router, whose 404 for a crashed actor is what used to
+// poison pooled upstream connections (see relayUpgrade).
 async function ensureResumed() {
-  if (!RESUME_HOOK) return;
-  if (Date.now() - lastResumeOk < 30000) return;
+  if (!RESUME_HOOK) return true;
+  if (Date.now() - lastResumeOk < 30000) return true;
   if (!resumePromise) {
     resumePromise = (async () => {
       const t0 = Date.now();
@@ -159,17 +164,21 @@ async function ensureResumed() {
         const r = await fetch(RESUME_HOOK, { method: 'POST', signal: AbortSignal.timeout(290000) });
         log('pre-resume ->', r.status, `${Date.now() - t0}ms`);
         if (r.ok) lastResumeOk = Date.now();
-      } catch (e) { log('pre-resume error', e.message); }
+        return r.ok;
+      } catch (e) { log('pre-resume error', e.message); return false; }
     })().finally(() => { resumePromise = null; });
   }
-  await resumePromise;
+  return resumePromise;
 }
 
 const server = http.createServer(async (req, res) => {
   if (req.url === '/healthz') { res.writeHead(200); return res.end('ok'); }
   if (serveStatic(req, res)) return;
   if (await handleApi(req, res)) return;
-  await ensureResumed();
+  if (!(await ensureResumed())) {
+    res.writeHead(503, { 'content-type': 'text/plain', 'connection': 'close', 'retry-after': '5' });
+    return res.end('actor not running; recovery in progress');
+  }
   lastActivity = Date.now();
   const headers = { ...req.headers, 'ate-target-actor': TARGET, host: ROUTER_HOST };
   delete headers['x-forwarded-for'];
@@ -181,9 +190,80 @@ const server = http.createServer(async (req, res) => {
   req.pipe(up);
 });
 
+// Relay an upgrade exchange with the router.
+//
+// The 101 case is a raw tunnel. Anything else (e.g. the router's 404 while
+// the actor is crashed) MUST terminate the client connection after the
+// response body: this socket has been detached from Node's HTTP parser by
+// the 'upgrade' event, so if it stays open, the client (oauth2-proxy's Go
+// transport) returns it to its connection pool as a healthy keep-alive
+// connection. The next request reused on it is then piped raw to the
+// router WITHOUT our ate-target-actor header injection, the router 404s
+// it again, and every later viewer reconnect inherits the poisoned
+// connection — the viewer loops on "reconnecting" even after the actor
+// recovers, until the gateway pod restarts (observed 2026-12-19/20).
+// So: buffer a non-101 response, rewrite it to Connection: close, send
+// it, and end both sockets.
+const UPGRADE_HEAD_TIMEOUT_MS = 30000;
+const MAX_NON101_BYTES = 1024 * 1024;
+function relayUpgrade(up, socket, onActivity) {
+  let buf = Buffer.alloc(0);
+  let decided = false;
+  const timer = setTimeout(() => {
+    if (!decided) { log('ws upgrade: upstream response timeout'); socket.destroy(); up.destroy(); }
+  }, UPGRADE_HEAD_TIMEOUT_MS);
+  timer.unref && timer.unref();
+
+  function fail() { clearTimeout(timer); socket.destroy(); up.destroy(); }
+
+  up.on('data', function onData(chunk) {
+    if (decided) return;
+    buf = Buffer.concat([buf, chunk]);
+    if (buf.length > MAX_NON101_BYTES) { log('ws upgrade: non-101 response too large'); return fail(); }
+    const headEnd = buf.indexOf('\r\n\r\n');
+    if (headEnd === -1) return;
+    const headText = buf.subarray(0, headEnd).toString('latin1');
+    const status = parseInt((headText.split('\r\n')[0] || '').split(' ')[1], 10);
+    if (status === 101) {
+      decided = true;
+      clearTimeout(timer);
+      up.removeListener('data', onData);
+      socket.write(buf);
+      up.pipe(socket);
+      socket.pipe(up);
+      if (onActivity) socket.on('data', onActivity);
+      return;
+    }
+    // Non-101: wait for the complete body before answering, so we can
+    // close cleanly after it instead of truncating or hanging.
+    const body = buf.subarray(headEnd + 4);
+    const clMatch = headText.match(/^content-length:\s*(\d+)\s*$/im);
+    const chunked = /^transfer-encoding:.*chunked/im.test(headText);
+    let complete = false;
+    if (clMatch) complete = body.length >= parseInt(clMatch[1], 10);
+    else if (chunked) complete = /(?:^|\r\n)0\r\n\r\n$/.test(body.toString('latin1'));
+    else complete = true; // no body framing: treat what we have as the body
+    if (!complete) return;
+    decided = true;
+    clearTimeout(timer);
+    up.removeListener('data', onData);
+    log('ws upgrade: upstream answered', status, '; closing client connection');
+    const lines = headText.split('\r\n').filter((l) => !/^connection:/i.test(l));
+    lines.push('connection: close');
+    socket.end(Buffer.concat([Buffer.from(lines.join('\r\n') + '\r\n\r\n', 'latin1'), body]));
+    up.destroy();
+  });
+  up.on('end', () => { if (!decided) { decided = true; clearTimeout(timer); socket.end(buf); } });
+  up.on('error', (e) => { log('ws upstream error', e.message); fail(); });
+  socket.on('error', fail);
+}
+
 server.on('upgrade', async (req, socket, head) => {
   lastActivity = Date.now();
-  await ensureResumed();
+  if (!(await ensureResumed())) {
+    socket.end('HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\nretry-after: 5\r\n\r\n');
+    return;
+  }
   const up = tls.connect(tlsOpts(), () => {
     const headers = { ...req.headers, 'ate-target-actor': TARGET, host: ROUTER_HOST };
     let raw = `${req.method} ${req.url} HTTP/1.1\r\n`;
@@ -191,12 +271,8 @@ server.on('upgrade', async (req, socket, head) => {
     raw += '\r\n';
     up.write(raw);
     if (head && head.length) up.write(head);
-    up.pipe(socket); socket.pipe(up);
   });
-  const done = () => { socket.destroy(); up.destroy(); };
-  up.on('error', (e) => { log('ws upstream error', e.message); done(); });
-  socket.on('error', done);
-  socket.on('data', () => { lastActivity = Date.now(); });
+  relayUpgrade(up, socket, () => { lastActivity = Date.now(); });
 });
 
 // Idle suspend: ask the suspend hook (kubectl-ate sidecar) to checkpoint the
@@ -217,4 +293,8 @@ setInterval(async () => {
   suspending = false;
 }, 60000).unref();
 
-server.listen(PORT, '0.0.0.0', () => log(`gateway proxy on ${PORT} -> ${TARGET} via ${ROUTER_HOST}:${ROUTER_PORT}`));
+if (require.main === module) {
+  server.listen(PORT, '0.0.0.0', () => log(`gateway proxy on ${PORT} -> ${TARGET} via ${ROUTER_HOST}:${ROUTER_PORT}`));
+}
+
+module.exports = { relayUpgrade };

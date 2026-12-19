@@ -1,85 +1,65 @@
 'use strict';
 // Actor lifecycle hook for the gateway proxy:
-//   POST /suspend -> kubectl-ate suspend actor (sync mode, returns once the
-//                    snapshot is durable in object storage)
-//   POST /resume  -> kubectl-ate resume actor, waiting until RUNNING.
-//                    The router's auto-resume is bound by its 30s request
-//                    timeout, which cancels slow snapshot downloads on a
-//                    cold worker; resuming through the API first avoids
-//                    that cancel-and-retry loop.
+//   POST /suspend -> drive actor to SUSPENDED (sync snapshot, durable)
+//   POST /resume  -> drive actor to RUNNING, reverting out of CRASHED
+//                    first if needed. The router's auto-resume is bound by
+//                    its 30s request timeout, which cancels slow snapshot
+//                    downloads on a cold worker; resuming through the API
+//                    first avoids that cancel-and-retry loop.
+//
+// Plus a watchdog: if the actor is found CRASHED (e.g. a substrate/worker
+// rollout recreated its worker pod), revert to the latest snapshot and
+// resume without waiting for the next user access or hourly wake, so the
+// 1Password keepalive cadence is not broken for hours. Attempts are
+// rate-limited so an actor that crashes on every resume is not hammered;
+// user access (pre-resume) and the wake job still try regardless.
 const http = require('http');
-const { execFile } = require('child_process');
+const { createActor } = require('./actor');
 
 const PORT = parseInt(process.env.SUSPEND_PORT || '8090', 10);
-const TARGET = process.env.ATE_TARGET_ACTOR || 'browser/main';
-const [atespace, actor] = TARGET.split('/');
-const TOKEN_FILE = process.env.ATE_TOKEN_FILE || '/run/ate-token/token';
-const ENDPOINT = process.env.ATE_ENDPOINT || 'api.ate-system.svc:443';
-const BASE = ['--endpoint', ENDPOINT, '--token-file', TOKEN_FILE];
-
+const WATCHDOG_INTERVAL_MS = parseInt(process.env.WATCHDOG_INTERVAL_MS || '60000', 10);
+const WATCHDOG_COOLDOWN_MS = parseInt(process.env.WATCHDOG_COOLDOWN_MS || '600000', 10);
 const log = (...a) => console.log(new Date().toISOString(), ...a);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function ate(args, timeout = 300000) {
-  return new Promise((resolve) => {
-    execFile('kubectl-ate', [...BASE, ...args], { timeout }, (e, stdout, stderr) => {
-      resolve({ ok: !e, stdout: String(stdout || ''), stderr: String(stderr || (e && e.message) || '') });
-    });
+const actor = createActor();
+
+// Serialize lifecycle operations: a suspend must not race a resume/revert.
+let chain = Promise.resolve();
+let opInFlight = false;
+function enqueue(fn) {
+  const p = chain.then(async () => {
+    opInFlight = true;
+    try { return await fn(); } finally { opInFlight = false; }
   });
+  chain = p.catch(() => {});
+  return p;
 }
 
-async function actorState() {
-  const r = await ate(['get', 'actor', actor, '-a', atespace, '-o', 'json'], 30000);
-  if (!r.ok) return null;
-  try { return JSON.parse(r.stdout).status.state; } catch { return null; }
+let lastWatchdogAttempt = 0;
+async function watchdogTick() {
+  if (opInFlight) return;
+  if (Date.now() - lastWatchdogAttempt < WATCHDOG_COOLDOWN_MS) return;
+  const state = await actor.actorState();
+  if (state !== 'ACTOR_STATE_CRASHED') return;
+  lastWatchdogAttempt = Date.now();
+  log('watchdog: actor CRASHED; auto-reverting and resuming');
+  const r = await enqueue(() => actor.ensureRunning());
+  log('watchdog recovery', r.ok ? 'ok' : `failed: ${r.stderr}`);
 }
 
-async function resume() {
-  const deadline = Date.now() + 280000;
-  for (;;) {
-    const state = await actorState();
-    if (state === 'ACTOR_STATE_RUNNING') return { ok: true, stdout: 'already running' };
-    if (state === 'ACTOR_STATE_SUSPENDED') {
-      const r = await ate(['resume', 'actor', actor, '-a', atespace]);
-      if (r.ok) return r;
-      log('resume attempt failed:', r.stderr.trim());
-    }
-    // RESUMING/SUSPENDING or transient error: wait and re-check. A resume
-    // started by the router may be cancelled by its timeout; once the actor
-    // falls back to SUSPENDED the loop above retries through the API.
-    if (Date.now() > deadline) return { ok: false, stderr: `timeout waiting for RUNNING (state=${state})` };
-    await sleep(3000);
-  }
+if (WATCHDOG_INTERVAL_MS > 0) {
+  setInterval(() => { watchdogTick().catch((e) => log('watchdog error', e.message)); }, WATCHDOG_INTERVAL_MS).unref();
 }
-
-let resumeInFlight = null;
 
 http.createServer(async (req, res) => {
   if (req.method !== 'POST') { res.writeHead(405); return res.end(); }
   const path = new URL(req.url, 'http://x').pathname;
-  if (path === '/suspend') {
-    // Retry: a suspend RPC erroring after checkpoint leaves the actor in
-    // SUSPENDING with no self-recovery; re-issuing suspend unsticks it.
-    let r = { ok: false, stderr: 'not attempted' };
-    const deadline = Date.now() + 280000;
-    for (;;) {
-      if ((await actorState()) === 'ACTOR_STATE_SUSPENDED') { r = { ok: true, stdout: 'already suspended' }; break; }
-      r = await ate(['suspend', 'actor', actor, '-a', atespace, '--mode', 'sync']);
-      log('suspend', TARGET, r.ok ? 'ok' : `failed: ${r.stderr.trim()}`);
-      if (r.ok || Date.now() > deadline) break;
-      await sleep(10000);
-    }
-    res.writeHead(r.ok ? 200 : 500, { 'content-type': 'text/plain' });
-    return res.end(r.ok ? r.stdout : r.stderr);
-  }
-  if (path === '/resume') {
-    if (!resumeInFlight) {
-      resumeInFlight = resume().finally(() => { resumeInFlight = null; });
-    }
-    const r = await resumeInFlight;
-    log('resume', TARGET, r.ok ? 'ok' : `failed: ${r.stderr.trim()}`);
+  if (path === '/suspend' || path === '/resume') {
+    const verb = path.slice(1);
+    const r = await enqueue(() => (verb === 'resume' ? actor.ensureRunning() : actor.ensureSuspended()));
+    log(verb, actor.target, r.ok ? 'ok' : `failed: ${r.stderr}`);
     res.writeHead(r.ok ? 200 : 500, { 'content-type': 'text/plain' });
     return res.end(r.ok ? r.stdout : r.stderr);
   }
   res.writeHead(404); return res.end();
-}).listen(PORT, '127.0.0.1', () => log(`lifecycle hook on 127.0.0.1:${PORT} for ${TARGET}`));
+}).listen(PORT, '127.0.0.1', () => log(`lifecycle hook on 127.0.0.1:${PORT} for ${actor.target} (watchdog ${WATCHDOG_INTERVAL_MS}ms)`));
