@@ -96,3 +96,32 @@ test('ensureRunning times out with the last state instead of looping forever', a
   assert.equal(r.ok, false);
   assert.match(r.stderr, /ACTOR_STATE_RESUMING/);
 });
+
+test('ensureSuspended guard turning false stops issuance (no resume tug-of-war)', async () => {
+  // Suspend RPC "fails" (actor stays RUNNING, as when a viewer resume
+  // lands); guard allows the first issuance, then reports activity.
+  const f = fakeAte('ACTOR_STATE_RUNNING', { 'ACTOR_STATE_RUNNING:suspend': null });
+  const actor = createActor({ ate: f.ate, ...fast });
+  let guardCalls = 0;
+  const r = await actor.ensureSuspended(5000, { shouldSuspend: async () => ++guardCalls === 1 });
+  assert.equal(r.ok, true);
+  assert.equal(r.skipped, true);
+  assert.deepEqual(f.calls.filter((c) => c !== 'get'), ['suspend']);
+});
+
+test('ensureSuspended guard false from the start issues nothing', async () => {
+  const f = fakeAte('ACTOR_STATE_RUNNING', { 'ACTOR_STATE_RUNNING:suspend': 'ACTOR_STATE_SUSPENDED' });
+  const actor = createActor({ ate: f.ate, ...fast });
+  const r = await actor.ensureSuspended(5000, { shouldSuspend: async () => false });
+  assert.equal(r.ok, true);
+  assert.equal(r.skipped, true);
+  assert.deepEqual(f.calls.filter((c) => c !== 'get'), []);
+});
+
+test('ensureSuspended without guard behaves as before', async () => {
+  const f = fakeAte('ACTOR_STATE_RUNNING', { 'ACTOR_STATE_RUNNING:suspend': 'ACTOR_STATE_SUSPENDED' });
+  const actor = createActor({ ate: f.ate, ...fast });
+  const r = await actor.ensureSuspended(5000);
+  assert.equal(r.ok, true);
+  assert.equal(r.skipped, undefined);
+});

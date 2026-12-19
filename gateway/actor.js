@@ -96,13 +96,29 @@ function createActor(opts = {}) {
 
   // Drive the actor to SUSPENDED from any state. CRASHED reverts straight
   // to the snapshot, which is the suspended state we want anyway.
-  async function ensureSuspended(deadlineMs = 280000) {
+  //
+  // opts.shouldSuspend, when given, is re-checked immediately before every
+  // suspend/revert issuance. If it turns false (user became active, or
+  // activity became indeterminate), stop issuing and return
+  // { ok: true, skipped: true } instead of fighting a concurrent resume:
+  // without this, the loop sees RUNNING after each viewer resume and
+  // re-suspends, tug-of-war checkpointing for minutes (2026-12-20).
+  // A suspend already in flight may still complete; the viewer's
+  // pre-resume then brings the actor back exactly once.
+  async function ensureSuspended(deadlineMs = 280000, opts = {}) {
     const deadline = Date.now() + deadlineMs;
     let lastState = null;
     for (;;) {
       const state = await actorState();
       lastState = state;
       if (state === 'ACTOR_STATE_SUSPENDED') return { ok: true, stdout: 'suspended' };
+      const issuable = state === 'ACTOR_STATE_CRASHED'
+        || state === 'ACTOR_STATE_RUNNING'
+        || state === 'ACTOR_STATE_SUSPENDING';
+      if (issuable && opts.shouldSuspend && !(await opts.shouldSuspend())) {
+        logFn('suspend aborted by guard; leaving actor as-is');
+        return { ok: true, stdout: 'suspend skipped', skipped: true };
+      }
       if (state === 'ACTOR_STATE_CRASHED') {
         logFn('actor CRASHED; reverting to latest snapshot (= suspended)');
         const r = await revert();

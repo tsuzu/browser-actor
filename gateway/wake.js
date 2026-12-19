@@ -9,29 +9,115 @@
 // (worker/substrate rollout, OOM, ...), ensureRunning reverts it to the
 // latest snapshot and resumes. Before this, a crashed actor made every
 // hourly wake fail identically until a human reverted it by hand.
+//
+// The suspend decision is fail-safe, never fail-open. On 2026-12-20 a wake
+// job whose activity check timed out (gateway unreachable) logged
+// "suspending anyway" and fought the viewer's resume for ~3 minutes,
+// checkpointing repeatedly (snapshot gen102->108). "Cannot tell whether
+// the user is active" must mean "do not suspend": the keepalive goal is
+// already met by the resume, leaving the actor RUNNING only costs a
+// worker slot, and the gateway's own 30-minute idle suspend is the
+// backstop — its lastActivity resets to gateway start time, so it fires
+// 30 minutes after the gateway recovers even if every wake check failed
+// during the outage. The next hourly wake also retries the check.
 const { createActor } = require('./actor');
 
 const ACTIVITY_URL = process.env.ACTIVITY_URL || 'http://browser-gateway.browser.svc:8080/api/activity';
 const AWAKE_MS = parseInt(process.env.AWAKE_MS || '180000', 10);
+const RECENT_ACTIVITY_MS = 10 * 60 * 1000;
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const actor = createActor();
+// Classify gateway activity as 'recent' | 'idle' | 'unknown'. Anything
+// other than a well-formed response with a numeric lastActivity is
+// 'unknown' (network error, timeout, non-200, malformed JSON, missing or
+// non-numeric field) — callers must not suspend on 'unknown'.
+// Retries absorb a transient blip so one dropped packet does not leave
+// the actor running until the gateway idle suspend catches it.
+async function checkActivity(opts = {}) {
+  const url = opts.url || ACTIVITY_URL;
+  const fetchFn = opts.fetchFn || fetch;
+  const sleepFn = opts.sleep || sleep;
+  const attempts = opts.attempts ?? 3;
+  const retryMs = opts.retryMs ?? 5000;
+  const timeoutMs = opts.timeoutMs ?? 10000;
+  const now = opts.now || Date.now;
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const res = await fetchFn(url, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) throw new Error(`activity endpoint -> ${res.status}`);
+      const body = await res.json();
+      const lastActivity = body && body.lastActivity;
+      if (typeof lastActivity !== 'number' || !Number.isFinite(lastActivity)) {
+        throw new Error('activity endpoint returned no numeric lastActivity');
+      }
+      // A future timestamp (clock skew) counts as recent: fail-safe.
+      const ageMs = now() - lastActivity;
+      return { status: ageMs < RECENT_ACTIVITY_MS ? 'recent' : 'idle', lastActivity, ageMs };
+    } catch (e) {
+      lastError = e;
+      if (attempt < attempts) await sleepFn(retryMs);
+    }
+  }
+  return { status: 'unknown', error: lastError ? lastError.message : 'unknown error' };
+}
 
-(async () => {
+async function runWake(opts = {}) {
+  const actor = opts.actor || createActor();
+  const logFn = opts.log || log;
+  const sleepFn = opts.sleep || sleep;
+  const awakeMs = opts.awakeMs ?? AWAKE_MS;
+  const check = opts.checkActivity || (() => checkActivity(opts.activityOpts));
+
   const t0 = Date.now();
   const r = await actor.ensureRunning();
-  log('resume done', r.ok ? `${Date.now() - t0}ms` : `failed: ${r.stderr}`);
-  if (!r.ok) process.exit(1);
-  await sleep(AWAKE_MS);
-  try {
-    const a = await (await fetch(ACTIVITY_URL, { signal: AbortSignal.timeout(10000) })).json();
-    if (Date.now() - a.lastActivity < 10 * 60 * 1000) {
-      log('recent user activity; leaving actor running');
-      return;
+  logFn('resume done', r.ok ? `${Date.now() - t0}ms` : `failed: ${r.stderr}`);
+  if (!r.ok) return { ok: false, suspended: false, reason: 'resume-failed' };
+
+  await sleepFn(awakeMs);
+
+  const activity = await check();
+  if (activity.status === 'recent') {
+    logFn('recent user activity; leaving actor running');
+    return { ok: true, suspended: false, reason: 'recent-activity' };
+  }
+  if (activity.status !== 'idle') {
+    // Fail-safe: indeterminate activity never suspends. Keepalive is
+    // already satisfied; gateway idle suspend / next wake will retry.
+    logFn(`activity check indeterminate (${activity.error}); leaving actor running, not suspending`);
+    return { ok: true, suspended: false, reason: 'activity-unknown' };
+  }
+
+  // Re-validate immediately before every suspend issuance inside
+  // ensureSuspended: if the user arrives (or the check stops answering)
+  // while a suspend is being driven, stop issuing instead of fighting
+  // the viewer's resume. Single attempt here — an indeterminate recheck
+  // aborts the suspend, which is the safe side.
+  const shouldSuspend = async () => {
+    const a = opts.checkActivity
+      ? await check()
+      : await checkActivity({ ...opts.activityOpts, attempts: 1 });
+    if (a.status !== 'idle') {
+      logFn(`activity recheck is ${a.status}${a.error ? ` (${a.error})` : ''}; aborting suspend`);
+      return false;
     }
-  } catch (e) { log('activity check failed, suspending anyway:', e.message); }
-  const s = await actor.ensureSuspended();
-  log('suspend done', s.ok ? 'ok' : `failed: ${s.stderr}`);
-  if (!s.ok) process.exit(1);
-})().catch((e) => { log('wake error', e.message); process.exit(1); });
+    return true;
+  };
+
+  const s = await actor.ensureSuspended(undefined, { shouldSuspend });
+  if (s.skipped) {
+    logFn('suspend skipped; leaving actor running');
+    return { ok: true, suspended: false, reason: 'suspend-skipped' };
+  }
+  logFn('suspend done', s.ok ? 'ok' : `failed: ${s.stderr}`);
+  return { ok: s.ok, suspended: s.ok, reason: s.ok ? 'suspended' : 'suspend-failed' };
+}
+
+if (require.main === module) {
+  runWake()
+    .then((r) => { if (!r.ok) process.exit(1); })
+    .catch((e) => { log('wake error', e.message); process.exit(1); });
+}
+
+module.exports = { checkActivity, runWake, RECENT_ACTIVITY_MS };
