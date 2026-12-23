@@ -1,21 +1,24 @@
 metadata:
   atespace: browser
-  # v4: headful Chrome under Xvfb (3840x2160 virtual monitor) +
-  # real-monitor screen metrics (2026-12-23). Headless was getting
-  # bot-flagged (HeadlessChrome UA, screen == viewport, no fine
-  # pointer). --disable-gpu (SwiftShader) unchanged for now.
-  # v3: cpu 1500m -> 3000m (2026-12-21). v2: memory 3Gi -> 6Gi
-  # after two OOM crashes on 2026-12-18. Templates are immutable;
-  # repoint the suspended actor with
-  # `kubectl-ate update actor main -a browser --template browser-v4`
+  # v5: headful branded Google Chrome under Xvfb (3840x2160 virtual
+  # monitor) + real-monitor screen metrics (2026-12-23). Headless CfT
+  # was getting bot-flagged (HeadlessChrome UA, UA-CH brands without
+  # "Google Chrome", screen == viewport, no fine pointer). 1Password
+  # is loaded per cold boot via CDP Extensions.loadUnpacked (same
+  # path-derived ID, profile data carries over). --disable-gpu
+  # (SwiftShader) unchanged for now. v4 was the CfT headful step,
+  # never deployed to prod (folded into v5). v3: cpu 1500m -> 3000m
+  # (2026-12-21). v2: memory 3Gi -> 6Gi (2026-12-18). Templates are
+  # immutable; repoint the suspended actor with
+  # `kubectl-ate update actor main -a browser --template browser-v5`
   # (keeps the durableDir profile, cold-boots, 1Password needs re-unlock).
-  name: browser-v4
+  name: browser-v5
 workerSelector:
   matchLabels:
     workload: browser
 containers:
 - name: browser
-  image: ghcr.io/tsuzu/browser-actor@sha256:86fb384f73a958bcc22ab53c068ceb8e671ebbd302ba7955d82d32ce187afeec
+  image: ghcr.io/tsuzu/browser-actor@sha256:a7c2139b2be7b010149ce8a9126659bee5d5277a12db28282e5c149114e25c36
   wakeupProbe:
     httpGet:
       path: /readyz
