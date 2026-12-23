@@ -19,8 +19,6 @@ FROM node:22-bookworm-slim
 # renovate: datasource=deb depName=google-chrome-stable registryUrl=https://dl.google.com/linux/chrome/deb?suite=stable&components=main&binaryArch=amd64
 ARG CHROME_DEB_VERSION=159.0.8154.112-1
 ARG CHROME_DEB_SHA256=41145cd1d7b45a1e6138cb5dd57af3ceadd500693c011638c9befc8be8cede84
-# Extension CRX is fetched for this Chrome version at build time.
-ARG CHROME_VERSION=159.0.8154.112
 
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
@@ -55,21 +53,18 @@ RUN curl -fsSL -o /tmp/chrome.deb \
 # install path must stay stable across image rebuilds for profile
 # data (sign-in, settings) to carry over. loadUnpacked returns the
 # same ID branded as CfT did, verified 2026-12-23.)
-RUN mkdir -p /opt/ext/1password \
- && curl -fsSL -o /tmp/ext.crx \
-      "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=${CHROME_VERSION}&acceptformat=crx2,crx3&x=id%3Daeblfdkhhhdcdjpifhhbdiojplfjncoa%26uc" \
- && python3 - <<'PY'
-import json, struct, zipfile
-buf = open('/tmp/ext.crx', 'rb').read()
-assert buf[:4] == b'Cr24', 'not a CRX'
-ver, hlen = struct.unpack_from('<II', buf, 4)
-off = 12 + hlen if ver == 3 else 16 + struct.unpack_from('<I', buf, 8)[0] + struct.unpack_from('<I', buf, 12)[0]
-open('/tmp/ext.zip', 'wb').write(buf[off:])
-zipfile.ZipFile('/tmp/ext.zip').extractall('/opt/ext/1password')
-m = json.load(open('/opt/ext/1password/manifest.json'))
-print('1Password extension', m['version'], 'min_chrome', m.get('minimum_chrome_version'))
-PY
-RUN rm -f /tmp/ext.crx /tmp/ext.zip
+#
+# PINNED to 8.12.48.25, copied from the browser-v3 image. Do NOT go
+# back to fetching "latest" CRX at build time: the v5 build silently
+# upgraded the extension to 8.12.50.20, whose service worker dies on
+# the existing signed-in profile with "InitializationError: Failed
+# to initialize core interface" (WASM core never initializes, popup
+# stuck on loadingConfig; fresh profile works). Extension upgrades
+# must be deliberate: bump EXT_VERSION + source image together and
+# verify against a signed-in profile before prod cutover.
+ARG EXT_VERSION=8.12.48.25
+COPY --from=ghcr.io/tsuzu/browser-actor@sha256:d8b960334c9f391d7930c8b121765d44039012b050b2b14ba8cb6095d5ea7975 /opt/ext/1password /opt/ext/1password
+RUN python3 -c "import json,sys; m=json.load(open('/opt/ext/1password/manifest.json')); print('1Password extension',m['version']); sys.exit(0 if m['version']=='${EXT_VERSION}' else 'extension version mismatch: '+m['version'])"
 
 WORKDIR /app
 COPY package.json ./
