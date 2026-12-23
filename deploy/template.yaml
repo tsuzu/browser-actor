@@ -1,20 +1,21 @@
 metadata:
   atespace: browser
-  # v3: cpu 1500m -> 3000m (2026-12-21). Software raster + JPEG
-  # screencast at DPR 2 saturated 1.5 cores even on yuzukosho's
-  # Ryzen AI 9 HX PRO 370; the worker pool limit went 2 -> 4 cores
-  # with it. v2 was memory 3Gi -> 6Gi after two OOM crashes on
-  # 2026-12-18. Templates are immutable; repoint the suspended
-  # actor with
-  # `kubectl-ate update actor main -a browser --template browser-v3`
+  # v4: headful Chrome under Xvfb (3840x2160 virtual monitor) +
+  # real-monitor screen metrics (2026-12-23). Headless was getting
+  # bot-flagged (HeadlessChrome UA, screen == viewport, no fine
+  # pointer). --disable-gpu (SwiftShader) unchanged for now.
+  # v3: cpu 1500m -> 3000m (2026-12-21). v2: memory 3Gi -> 6Gi
+  # after two OOM crashes on 2026-12-18. Templates are immutable;
+  # repoint the suspended actor with
+  # `kubectl-ate update actor main -a browser --template browser-v4`
   # (keeps the durableDir profile, cold-boots, 1Password needs re-unlock).
-  name: browser-v3
+  name: browser-v4
 workerSelector:
   matchLabels:
     workload: browser
 containers:
 - name: browser
-  image: ghcr.io/tsuzu/browser-actor@sha256:d8b960334c9f391d7930c8b121765d44039012b050b2b14ba8cb6095d5ea7975
+  image: ghcr.io/tsuzu/browser-actor@sha256:86fb384f73a958bcc22ab53c068ceb8e671ebbd302ba7955d82d32ce187afeec
   wakeupProbe:
     httpGet:
       path: /readyz
