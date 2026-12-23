@@ -10,6 +10,12 @@ Agent Substrate (ate) actor image, plus the mTLS gateway proxy that fronts it.
   the viewer-sized window) — headless was getting bot-flagged. The
   extension install path `/opt/ext/1password` must stay stable: unpacked
   extension IDs are path-derived, and profile data is keyed by that ID.
+  WebGL runs on Mesa llvmpipe (ANGLE GL + `--ignore-gpu-blocklist`, not
+  `--disable-gpu`/SwiftShader) and the browser locale is Japanese via
+  `LANG=ja_JP.UTF-8` env plus a one-time profile seed of
+  `intl.accept_languages`/`selected_languages` (`--lang` alone is
+  ineffective on Linux; seeding only `accept_languages` is overwritten
+  from `selected_languages`). See `seedLanguagePrefs()` in `server.js`.
   Branded Chrome (not Chrome for Testing) so UA-CH brands include
   "Google Chrome"; it ignores `--load-extension`, so `server.js` loads
   the extension via CDP `Extensions.loadUnpacked` on every cold boot

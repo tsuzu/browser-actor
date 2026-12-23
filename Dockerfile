@@ -14,6 +14,11 @@
 # NOTE: baking branded Chrome into this image and pushing it to public
 # GHCR redistributes Google's binary; the owner approved that as-is on
 # 2026-12-23.
+# Mesa llvmpipe (libgl1-mesa-dri etc., listed explicitly below — they
+# previously arrived only transitively) provides software OpenGL for
+# WebGL: server.js launches Chrome with ANGLE GL + --ignore-gpu-blocklist
+# instead of --disable-gpu (null WebGL context = bot tell; SwiftShader
+# renderer string = headless tell). See launchChromium() in server.js.
 FROM node:22-bookworm-slim
 
 # renovate: datasource=deb depName=google-chrome-stable registryUrl=https://dl.google.com/linux/chrome/deb?suite=stable&components=main&binaryArch=amd64
@@ -29,6 +34,7 @@ RUN apt-get update -qq \
       libx11-6 libxcb1 libxext6 libxi6 libxtst6 libglib2.0-0 libdbus-1-3 \
       libfontconfig1 libfreetype6 libharfbuzz0b libpng16-16 libudev1 \
       libvulkan1 libxshmfence1 libgl1 libegl1 libexpat1 libjpeg62-turbo \
+      libgl1-mesa-dri libegl-mesa0 libglx-mesa0 \
       libwebp7 fonts-liberation fonts-noto-cjk xvfb \
  && rm -rf /var/lib/apt/lists/*
 

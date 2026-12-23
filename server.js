@@ -110,6 +110,45 @@ async function launchDisplay() {
   throw new Error('Xvfb socket did not come up');
 }
 
+// One-time language migration (2026-12-23, verified in a disposable pod
+// with the prod v6 image): --lang=ja-JP alone does nothing on Linux —
+// Chrome takes its UI/Intl locale from the environment (LANG), and
+// navigator.languages / Accept-Language from the profile's
+// intl.selected_languages, which the existing profile froze at
+// "en-US,en" on first run. Setting only intl.accept_languages is
+// overwritten from selected_languages at startup; both must be seeded.
+// The marker makes this a one-time migration: if the user later changes
+// preferred languages in Settings, later cold boots must not fight it.
+// The ja_JP env in launchChromium() covers UI/Intl locale every boot.
+const LANGUAGE_MARKER = path.join(STATE_DIR, 'language-seeded-v1');
+const ACCEPT_LANGUAGES = 'ja-JP,ja,en-US,en';
+function seedLanguagePrefs() {
+  try {
+    if (fs.existsSync(LANGUAGE_MARKER)) return;
+    const prefPath = path.join(PROFILE_DIR, 'Default', 'Preferences');
+    let prefs = {};
+    if (fs.existsSync(prefPath)) {
+      // Never clobber a profile we cannot parse; retry next cold boot.
+      prefs = JSON.parse(fs.readFileSync(prefPath, 'utf8'));
+    }
+    prefs.intl = {
+      ...(prefs.intl || {}),
+      accept_languages: ACCEPT_LANGUAGES,
+      selected_languages: ACCEPT_LANGUAGES,
+    };
+    fs.mkdirSync(path.dirname(prefPath), { recursive: true });
+    const tmp = prefPath + '.tmp-language-seed';
+    fs.writeFileSync(tmp, JSON.stringify(prefs));
+    fs.renameSync(tmp, prefPath);
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.writeFileSync(LANGUAGE_MARKER, new Date().toISOString() + '\n');
+    log('seeded language prefs:', ACCEPT_LANGUAGES);
+  } catch (e) {
+    // Language is a fingerprint nicety; never block boot on it.
+    log('language seed failed (continuing):', e.message);
+  }
+}
+
 function launchChromium(haveSavedTabs) {
   const exe = process.env.CHROME_PATH || '/opt/google/chrome/chrome';
   const args = [
@@ -120,7 +159,23 @@ function launchChromium(haveSavedTabs) {
     '--no-default-browser-check',
     '--no-sandbox',
     '--disable-dev-shm-usage',
-    '--disable-gpu',
+    // WebGL via Mesa llvmpipe (software GL) instead of --disable-gpu,
+    // which left WebGL contexts null — a bot-detection tell. Measured
+    // 2026-12-23 (disposable pod, prod v6 image, Xvfb headful):
+    // ANGLE GL + --ignore-gpu-blocklist (software GL is blocklisted
+    // without it: "WebGL1 blocklisted") yields WebGL1/2 with renderer
+    // "ANGLE (Mesa/X.org, llvmpipe (LLVM 15.0.6 256 bits), OpenGL 4.5)"
+    // — what a GPU-less Linux desktop/VM reports. The alternative,
+    // --disable-gpu --enable-unsafe-swiftshader, also works but reports
+    // "SwiftShader Device (Subzero)", the classic headless/automation
+    // string detectors key on; it is the fallback if Mesa GL fails
+    // under gVisor (unverified there — pod test only, no /dev/dri in
+    // either). LIBGL_ALWAYS_SOFTWARE pins llvmpipe deterministically.
+    // Cost: animated WebGL screencast ~17fps vs ~34fps SwiftShader;
+    // heavy-shader throughput is comparable (~0.3s/frame both).
+    '--use-gl=angle',
+    '--use-angle=gl',
+    '--ignore-gpu-blocklist',
     // Keep the cookie/password encryption store the headless profile was
     // created with; headful would otherwise probe for a desktop keyring
     // (none here) and could strand existing cookies.
@@ -141,7 +196,18 @@ function launchChromium(haveSavedTabs) {
   log('launching chromium (headful on', DISPLAY + ')', exe);
   chromeProc = spawn(exe, args, {
     stdio: ['ignore', 'ignore', 'pipe'],
-    env: { ...process.env, DISPLAY },
+    env: {
+      ...process.env,
+      DISPLAY,
+      // UI/Intl locale: on Linux Chrome reads this, not --lang (the
+      // flag below is kept but measured ineffective alone). The image
+      // has no generated ja_JP glibc locale; Chrome's bundled ICU
+      // parses the env value itself (verified: Intl locale "ja").
+      LANG: 'ja_JP.UTF-8',
+      LANGUAGE: 'ja',
+      LC_ALL: 'ja_JP.UTF-8',
+      LIBGL_ALWAYS_SOFTWARE: '1',
+    },
   });
   chromeProc.stderr.on('data', (d) => {
     const s = d.toString();
@@ -708,6 +774,7 @@ async function main() {
   if (saved) nextTabId = saved.nextSeq;
   log(saved ? `state: ${saved.tabs.length} saved tabs, nextSeq=${saved.nextSeq}, active=${saved.activeId}` : 'state: none (first run)');
   await launchDisplay();
+  seedLanguagePrefs(); // before Chrome opens the profile; one-time, see above
   launchChromium(!!(saved && saved.tabs.length));
   const ver = await waitForCdp();
   log('chromium up:', ver.Browser);
