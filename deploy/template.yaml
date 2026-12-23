@@ -1,5 +1,9 @@
 metadata:
   atespace: browser
+  # v6: v5 + 1Password extension pinned back to 8.12.48.25 (v5's
+  # floating-latest CRX fetch silently upgraded it to 8.12.50.20,
+  # whose SW dies on the signed-in profile: InitializationError,
+  # popup stuck loading, unlock impossible — 2026-12-23).
   # v5: headful branded Google Chrome under Xvfb (3840x2160 virtual
   # monitor) + real-monitor screen metrics (2026-12-23). Headless CfT
   # was getting bot-flagged (HeadlessChrome UA, UA-CH brands without
@@ -10,15 +14,15 @@ metadata:
   # never deployed to prod (folded into v5). v3: cpu 1500m -> 3000m
   # (2026-12-21). v2: memory 3Gi -> 6Gi (2026-12-18). Templates are
   # immutable; repoint the suspended actor with
-  # `kubectl-ate update actor main -a browser --template browser-v5`
+  # `kubectl-ate update actor main -a browser --template browser-v6`
   # (keeps the durableDir profile, cold-boots, 1Password needs re-unlock).
-  name: browser-v5
+  name: browser-v6
 workerSelector:
   matchLabels:
     workload: browser
 containers:
 - name: browser
-  image: ghcr.io/tsuzu/browser-actor@sha256:a7c2139b2be7b010149ce8a9126659bee5d5277a12db28282e5c149114e25c36
+  image: ghcr.io/tsuzu/browser-actor@sha256:3533d08f1900b3eb2d451f8084c864ab333f89c18ddd333ae06df927b82423e2
   wakeupProbe:
     httpGet:
       path: /readyz
