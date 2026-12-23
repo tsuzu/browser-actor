@@ -1,5 +1,9 @@
 metadata:
   atespace: browser
+  # v7: v6 + WebGL via Mesa llvmpipe (ANGLE GL, no --disable-gpu:
+  # null WebGL context was a bot tell) + Japanese locale
+  # (LANG=ja_JP.UTF-8 + one-time intl prefs seed; --lang alone is
+  # ineffective on Linux, languages were en-US) — 2026-12-23.
   # v6: v5 + 1Password extension pinned back to 8.12.48.25 (v5's
   # floating-latest CRX fetch silently upgraded it to 8.12.50.20,
   # whose SW dies on the signed-in profile: InitializationError,
@@ -14,15 +18,15 @@ metadata:
   # never deployed to prod (folded into v5). v3: cpu 1500m -> 3000m
   # (2026-12-21). v2: memory 3Gi -> 6Gi (2026-12-18). Templates are
   # immutable; repoint the suspended actor with
-  # `kubectl-ate update actor main -a browser --template browser-v6`
+  # `kubectl-ate update actor main -a browser --template browser-v7`
   # (keeps the durableDir profile, cold-boots, 1Password needs re-unlock).
-  name: browser-v6
+  name: browser-v7
 workerSelector:
   matchLabels:
     workload: browser
 containers:
 - name: browser
-  image: ghcr.io/tsuzu/browser-actor@sha256:3533d08f1900b3eb2d451f8084c864ab333f89c18ddd333ae06df927b82423e2
+  image: ghcr.io/tsuzu/browser-actor@sha256:c9839aa51fc71c3c8f0351c287556f14c09cce2414df733a363209e3f4d6d37e
   wakeupProbe:
     httpGet:
       path: /readyz
