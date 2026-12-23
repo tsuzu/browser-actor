@@ -13,7 +13,8 @@ const fs = require('fs');
 const path = require('path');
 const net = require('net');
 const { spawn } = require('child_process');
-const { WebSocketServer } = require('ws');
+const WebSocket = require('ws');
+const { WebSocketServer } = WebSocket;
 const { chromium } = require('playwright-core');
 
 const PORT = parseInt(process.env.PORT || '80', 10);
@@ -110,7 +111,7 @@ async function launchDisplay() {
 }
 
 function launchChromium(haveSavedTabs) {
-  const exe = process.env.CHROME_PATH || '/opt/chrome/chrome-linux64/chrome';
+  const exe = process.env.CHROME_PATH || '/opt/google/chrome/chrome';
   const args = [
     `--remote-debugging-port=${CDP_PORT}`,
     '--remote-debugging-address=127.0.0.1',
@@ -128,8 +129,11 @@ function launchChromium(haveSavedTabs) {
     '--window-position=0,0',
     `--window-size=1280,${800 + chromeUiHeight}`,
     '--lang=ja-JP',
-    ...(fs.existsSync(path.join(EXT_DIR, 'manifest.json'))
-      ? [`--load-extension=${EXT_DIR}`, `--disable-extensions-except=${EXT_DIR}`] : []),
+    // Branded Chrome ignores --load-extension (since 137). This flag
+    // enables CDP Extensions.loadUnpacked, which loadExtension() calls
+    // after startup. The flag is visible in chrome://policy's flag list
+    // but not to web content.
+    '--enable-unsafe-extension-debugging',
     // First run: open START_URL. With saved tabs: let Chromium restore its own last session (keeps each tab's
     // back/forward history); the server then reconciles those pages with state/tabs.json by URL (see restoreTabs).
     ...(haveSavedTabs ? ['--restore-last-session'] : [START_URL]),
@@ -149,6 +153,58 @@ function launchChromium(haveSavedTabs) {
     log('chromium exited', code);
     process.exit(1);
   });
+}
+
+// Load the 1Password extension into branded Chrome via CDP.
+// Extensions.loadUnpacked (with --enable-unsafe-extension-debugging)
+// works over the normal --remote-debugging-port WebSocket; no
+// --remote-debugging-pipe needed (both verified 2026-12-23, and pipe+
+// port can coexist if ever wanted). The registration is session-only:
+// it does not persist in the profile, so this must run on every cold
+// boot. Extension data (sign-in, settings) does persist in the profile
+// under the path-derived ID, so re-loading restores the signed-in state.
+// A memory-fidelity snapshot/resume keeps the running Chrome, so no
+// reload is needed there.
+// Managed-policy force-install (ExtensionInstallForcelist) was rejected:
+// the store ID would orphan the existing profile data (re-sign-in +
+// settings redo), the browser shows "managed by your organization",
+// the extension service worker refuses DevTools attach ("Not allowed",
+// breaking the gateway extension menu), and opening the popup as a tab
+// via CDP makes the tab vanish (fresh-profile test) — the viewer's
+// unlock flow depends on that tab.
+async function loadExtension(ver) {
+  if (!fs.existsSync(path.join(EXT_DIR, 'manifest.json'))) {
+    log('no extension at', EXT_DIR, '- skipping loadUnpacked');
+    return;
+  }
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      const id = await new Promise((resolve, reject) => {
+        const ws = new WebSocket(ver.webSocketDebuggerUrl);
+        const timer = setTimeout(() => { ws.terminate(); reject(new Error('loadUnpacked timeout')); }, 10000);
+        ws.on('open', () => ws.send(JSON.stringify({
+          id: 1, method: 'Extensions.loadUnpacked', params: { path: EXT_DIR },
+        })));
+        ws.on('message', (data) => {
+          const m = JSON.parse(data.toString());
+          if (m.id !== 1) return;
+          clearTimeout(timer);
+          ws.close();
+          if (m.error) reject(new Error(JSON.stringify(m.error)));
+          else resolve(m.result && m.result.id);
+        });
+        ws.on('error', (e) => { clearTimeout(timer); reject(e); });
+      });
+      log('extension loaded via loadUnpacked:', id);
+      return;
+    } catch (e) {
+      log(`loadUnpacked attempt ${attempt} failed:`, e.message);
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+  // Browser stays usable without 1Password; failing the whole actor
+  // would loop cold boots. This is loud in the log instead.
+  log('ERROR: extension failed to load; continuing without 1Password');
 }
 
 async function waitForCdp() {
@@ -655,6 +711,9 @@ async function main() {
   launchChromium(!!(saved && saved.tabs.length));
   const ver = await waitForCdp();
   log('chromium up:', ver.Browser);
+  // Before Playwright connects / tabs are reconciled, so restored tabs
+  // get the extension's content scripts.
+  await loadExtension(ver);
   browser = await chromium.connectOverCDP(`http://127.0.0.1:${CDP_PORT}`);
   browser.on('disconnected', () => { shuttingDown = true; });
   context = browser.contexts()[0];

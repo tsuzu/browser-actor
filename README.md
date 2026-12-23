@@ -1,6 +1,6 @@
 # browser-actor
 
-Chrome for Testing + 1Password extension + CDP viewer, packaged as an
+Branded Google Chrome + 1Password extension + CDP viewer, packaged as an
 Agent Substrate (ate) actor image, plus the mTLS gateway proxy that fronts it.
 
 - `Dockerfile` — actor image (`ghcr.io/tsuzu/browser-actor`): viewer server
@@ -10,6 +10,10 @@ Agent Substrate (ate) actor image, plus the mTLS gateway proxy that fronts it.
   the viewer-sized window) — headless was getting bot-flagged. The
   extension install path `/opt/ext/1password` must stay stable: unpacked
   extension IDs are path-derived, and profile data is keyed by that ID.
+  Branded Chrome (not Chrome for Testing) so UA-CH brands include
+  "Google Chrome"; it ignores `--load-extension`, so `server.js` loads
+  the extension via CDP `Extensions.loadUnpacked` on every cold boot
+  (session-only registration, profile data persists).
 - `gateway/` — gateway image (`ghcr.io/tsuzu/browser-gateway`): thin mTLS
   reverse proxy to atenet-router, pinning `ate-target-actor`, with an
   idle-suspend hook. Authentication (Pocket ID via oauth2-proxy) sits in
