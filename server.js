@@ -30,9 +30,12 @@ const START_URL = process.env.START_URL || 'about:blank';
 const JPEG_QUALITY = parseInt(process.env.JPEG_QUALITY || '70', 10);
 const STATE_DIR = process.env.STATE_DIR || '/data/state';
 const STATE_FILE = path.join(STATE_DIR, 'tabs.json');
-// Virtual monitor the headful window lives on. Pages must report this as
-// screen.width/height no matter what size the viewer window is, like a
-// real 4K display; the browser window itself is smaller (viewer-sized).
+// Virtual monitor the headful window lives on (physical px). Pages must
+// report this monitor as screen.width/height no matter what size the
+// viewer window is, like a real 4K display; the browser window itself is
+// smaller (viewer-sized). screen.* are CSS px, so at deviceScaleFactor 2
+// the same monitor reports 1920x1080 (4K at 200% scaling) — see
+// applyViewport.
 const SCREEN = { width: 3840, height: 2160 };
 const DISPLAY_NUM = 99;
 const DISPLAY = `:${DISPLAY_NUM}`;
@@ -55,7 +58,7 @@ let chromeProc = null;
 // bookmarks bar when shown): outerHeight - innerHeight. Measured from the
 // live window in applyViewport(); this is only the pre-measurement guess
 // (and the initial --window-size offset).
-let chromeUiHeight = 87;
+let chromeUiHeight = 143; // measured on a fresh profile 2026-12-23
 
 function xSocketConnectable() {
   return new Promise((resolve) => {
@@ -414,21 +417,26 @@ async function applyViewport() {
     } });
   } catch (e) { log('setWindowBounds failed (continuing):', e.message); }
   // Screen metrics report the virtual monitor, not the viewer-sized
-  // window: screen == inner was a headless/automation tell.
+  // window: screen == inner was a headless/automation tell. screenWidth
+  // is in CSS px (verified on the test actor: passing 3840 at dpr 2
+  // reports screen.width 3840, i.e. an 8K panel), so divide the physical
+  // monitor size by the scale factor.
   await s.send('Emulation.setDeviceMetricsOverride', {
     width, height, deviceScaleFactor: dpr, mobile: false,
-    screenWidth: SCREEN.width, screenHeight: SCREEN.height,
+    screenWidth: Math.round(SCREEN.width / dpr),
+    screenHeight: Math.round(SCREEN.height / dpr),
     positionX: 0, positionY: 0,
   });
 }
 
 let resizeChain = Promise.resolve();
 function requestResize(w, h, dpr) {
-  // The window must fit the virtual monitor with its browser chrome, so
-  // the layout viewport caps at screen size minus the chrome UI height.
-  w = Math.max(200, Math.min(SCREEN.width, Math.round(w)));
-  h = Math.max(150, Math.min(SCREEN.height - chromeUiHeight, Math.round(h)));
   dpr = Math.max(1, Math.min(3, Number(dpr) || 1));
+  // The window must fit the virtual monitor (in CSS px at this scale
+  // factor) with its browser chrome, so the layout viewport caps at
+  // screen size minus the chrome UI height.
+  w = Math.max(200, Math.min(Math.floor(SCREEN.width / dpr), Math.round(w)));
+  h = Math.max(150, Math.min(Math.floor(SCREEN.height / dpr) - chromeUiHeight, Math.round(h)));
   resizeChain = resizeChain.then(async () => {
     if (viewport.width === w && viewport.height === h && viewport.dpr === dpr) return;
     viewport = { width: w, height: h, dpr };
