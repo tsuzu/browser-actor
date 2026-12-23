@@ -5,7 +5,10 @@ Agent Substrate (ate) actor image, plus the mTLS gateway proxy that fronts it.
 
 - `Dockerfile` — actor image (`ghcr.io/tsuzu/browser-actor`): viewer server
   on port 80, Chrome profile and tab state under `/data` (durableDir).
-  The extension install path `/opt/ext/1password` must stay stable: unpacked
+  Chrome runs headful on an Xvfb virtual monitor (3840×2160, spawned by
+  `server.js` before Chrome; screen metrics report the monitor size, not
+  the viewer-sized window) — headless was getting bot-flagged. The
+  extension install path `/opt/ext/1password` must stay stable: unpacked
   extension IDs are path-derived, and profile data is keyed by that ID.
 - `gateway/` — gateway image (`ghcr.io/tsuzu/browser-gateway`): thin mTLS
   reverse proxy to atenet-router, pinning `ate-target-actor`, with an

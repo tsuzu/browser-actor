@@ -1,7 +1,10 @@
 'use strict';
-// CDP-based AI agent browser PoC — single Node process:
-//  - HTTP + WS on 0.0.0.0:8080 (viewer at /, test page at /testpage)
-//  - launches Chromium with --remote-debugging-port=9222 (bound to 127.0.0.1)
+// CDP-based AI agent browser — single Node process:
+//  - HTTP + WS on 0.0.0.0:80 (viewer at /, test page at /testpage)
+//  - launches Xvfb (3840x2160 virtual monitor) and headful Chromium on it
+//    with --remote-debugging-port=9222 (bound to 127.0.0.1). Headful (not
+//    --headless) so sites see a normal window/screen/focus profile instead
+//    of headless tells; the viewer still only sees the page via screencast.
 //  - viewer channel: screencast frames + input + resize over one WebSocket
 //  - CDP passthrough (/json/*, /devtools/* and /cdp/<token>/...) for agent clients
 
@@ -27,6 +30,12 @@ const START_URL = process.env.START_URL || 'about:blank';
 const JPEG_QUALITY = parseInt(process.env.JPEG_QUALITY || '70', 10);
 const STATE_DIR = process.env.STATE_DIR || '/data/state';
 const STATE_FILE = path.join(STATE_DIR, 'tabs.json');
+// Virtual monitor the headful window lives on. Pages must report this as
+// screen.width/height no matter what size the viewer window is, like a
+// real 4K display; the browser window itself is smaller (viewer-sized).
+const SCREEN = { width: 3840, height: 2160 };
+const DISPLAY_NUM = 99;
+const DISPLAY = `:${DISPLAY_NUM}`;
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
@@ -39,12 +48,67 @@ function tokenOk(req, url) {
   return q === TOKEN || h === TOKEN || auth === TOKEN;
 }
 
-// ---------------------------------------------------------------- Chromium
+// ---------------------------------------------------------------- Xvfb + Chromium
+let xvfbProc = null;
 let chromeProc = null;
+// Height of the headful browser chrome (tab strip + toolbar, plus the
+// bookmarks bar when shown): outerHeight - innerHeight. Measured from the
+// live window in applyViewport(); this is only the pre-measurement guess
+// (and the initial --window-size offset).
+let chromeUiHeight = 87;
+
+function xSocketConnectable() {
+  return new Promise((resolve) => {
+    const sock = net.connect(`/tmp/.X11-unix/X${DISPLAY_NUM}`);
+    sock.once('connect', () => { sock.destroy(); resolve(true); });
+    sock.once('error', () => resolve(false));
+  });
+}
+
+// Start the virtual X server Chrome will be headful on. Both processes live
+// in the actor, so a memory-fidelity snapshot/resume restores them together.
+// On a cold boot there may be a stale lock/socket from a previous life of
+// the rootfs: if nothing answers on the socket, clear them and spawn; if a
+// server does answer (previous incarnation still running), reuse it.
+async function launchDisplay() {
+  if (await xSocketConnectable()) {
+    log('reusing existing X server on', DISPLAY);
+    return;
+  }
+  for (const f of [`/tmp/.X${DISPLAY_NUM}-lock`, `/tmp/.X11-unix/X${DISPLAY_NUM}`]) {
+    try { fs.unlinkSync(f); } catch {}
+  }
+  try { fs.mkdirSync('/tmp/.X11-unix', { recursive: true, mode: 0o1777 }); } catch {}
+  const exe = process.env.XVFB_PATH || 'Xvfb';
+  const args = [DISPLAY, '-screen', '0', `${SCREEN.width}x${SCREEN.height}x24`,
+    '-nolisten', 'tcp', '-ac', '-noreset'];
+  log('launching Xvfb', exe, args.join(' '));
+  xvfbProc = spawn(exe, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderrTail = '';
+  xvfbProc.stderr.on('data', (d) => {
+    stderrTail = (stderrTail + d.toString()).slice(-2000);
+    process.stderr.write('[xvfb] ' + d.toString());
+  });
+  xvfbProc.on('exit', (code) => {
+    if (shuttingDown) return; // expected (we killed it)
+    // Without the display Chrome is dead or about to be; treat like a
+    // Chrome exit so the actor restarts clean instead of limping.
+    shuttingDown = true;
+    try { saveStateNow(); } catch {}
+    log('Xvfb exited', code, stderrTail.trim().split('\n').pop() || '');
+    process.exit(1);
+  });
+  for (let i = 0; i < 200; i++) {
+    if (xvfbProc.exitCode !== null) throw new Error(`Xvfb exited early (${xvfbProc.exitCode}): ${stderrTail.trim()}`);
+    if (await xSocketConnectable()) { log('Xvfb up on', DISPLAY); return; }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error('Xvfb socket did not come up');
+}
+
 function launchChromium(haveSavedTabs) {
   const exe = process.env.CHROME_PATH || '/opt/chrome/chrome-linux64/chrome';
   const args = [
-    '--headless=new',
     `--remote-debugging-port=${CDP_PORT}`,
     '--remote-debugging-address=127.0.0.1',
     `--user-data-dir=${PROFILE_DIR}`,
@@ -53,7 +117,13 @@ function launchChromium(haveSavedTabs) {
     '--no-sandbox',
     '--disable-dev-shm-usage',
     '--disable-gpu',
-    '--window-size=1280,800',
+    // Keep the cookie/password encryption store the headless profile was
+    // created with; headful would otherwise probe for a desktop keyring
+    // (none here) and could strand existing cookies.
+    '--password-store=basic',
+    '--disable-session-crashed-bubble',
+    '--window-position=0,0',
+    `--window-size=1280,${800 + chromeUiHeight}`,
     '--lang=ja-JP',
     ...(fs.existsSync(path.join(EXT_DIR, 'manifest.json'))
       ? [`--load-extension=${EXT_DIR}`, `--disable-extensions-except=${EXT_DIR}`] : []),
@@ -61,8 +131,11 @@ function launchChromium(haveSavedTabs) {
     // back/forward history); the server then reconciles those pages with state/tabs.json by URL (see restoreTabs).
     ...(haveSavedTabs ? ['--restore-last-session'] : [START_URL]),
   ];
-  log('launching chromium', exe);
-  chromeProc = spawn(exe, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  log('launching chromium (headful on', DISPLAY + ')', exe);
+  chromeProc = spawn(exe, args, {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    env: { ...process.env, DISPLAY },
+  });
   chromeProc.stderr.on('data', (d) => {
     const s = d.toString();
     if (/DevTools listening|FATAL/.test(s)) process.stderr.write('[chrome] ' + s);
@@ -261,7 +334,7 @@ async function doAttach(page) {
   await session.send('Page.enable');
   await refreshNav();
   await applyViewport();
-  // Headless Chromium throttles painting of background tabs -> bring the viewed one to front so frames keep coming.
+  // Background tabs throttle painting -> bring the viewed one to front so frames keep coming.
   await session.send('Page.bringToFront').catch(() => {});
   if (viewers.size) await startScreencast();
   broadcast(status());
@@ -312,23 +385,49 @@ async function applyViewport() {
   if (!current) return;
   const { width, height, dpr } = viewport;
   const s = current.session;
+  // Measure the headful browser-chrome height from the live window so the
+  // outer bounds we set leave outerHeight = innerHeight + chrome UI, like
+  // a real window. Before the first override this is the true UI height;
+  // afterwards outer-inner reproduces the offset we last applied, so the
+  // value is stable. Implausible readings (0 under some overrides) are
+  // ignored and the previous value kept.
+  try {
+    const r = await Promise.race([
+      s.send('Runtime.evaluate', { returnByValue: true, expression: 'window.outerHeight - window.innerHeight' }),
+      new Promise((resolve) => setTimeout(() => resolve(null), 500)),
+    ]);
+    const ui = r && r.result && r.result.value;
+    if (typeof ui === 'number' && ui >= 30 && ui <= 200) chromeUiHeight = Math.round(ui);
+  } catch {}
   // Real resize: change the window bounds (best effort) and override device metrics so
   // the page's layout viewport (window.innerWidth/innerHeight) becomes exactly the client size.
+  // Bounds are the OUTER window size, so height includes the browser chrome;
+  // the window sits at the top-left of the virtual monitor and never
+  // exceeds it.
   try {
     const { windowId } = await s.send('Browser.getWindowForTarget');
     await s.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } }).catch(() => {});
-    await s.send('Browser.setWindowBounds', { windowId, bounds: { width, height } });
-  } catch (e) { /* not fatal in headless */ }
+    await s.send('Browser.setWindowBounds', { windowId, bounds: {
+      left: 0, top: 0,
+      width: Math.min(width, SCREEN.width),
+      height: Math.min(height + chromeUiHeight, SCREEN.height),
+    } });
+  } catch (e) { log('setWindowBounds failed (continuing):', e.message); }
+  // Screen metrics report the virtual monitor, not the viewer-sized
+  // window: screen == inner was a headless/automation tell.
   await s.send('Emulation.setDeviceMetricsOverride', {
     width, height, deviceScaleFactor: dpr, mobile: false,
-    screenWidth: width, screenHeight: height,
+    screenWidth: SCREEN.width, screenHeight: SCREEN.height,
+    positionX: 0, positionY: 0,
   });
 }
 
 let resizeChain = Promise.resolve();
 function requestResize(w, h, dpr) {
-  w = Math.max(200, Math.min(4096, Math.round(w)));
-  h = Math.max(150, Math.min(4096, Math.round(h)));
+  // The window must fit the virtual monitor with its browser chrome, so
+  // the layout viewport caps at screen size minus the chrome UI height.
+  w = Math.max(200, Math.min(SCREEN.width, Math.round(w)));
+  h = Math.max(150, Math.min(SCREEN.height - chromeUiHeight, Math.round(h)));
   dpr = Math.max(1, Math.min(3, Number(dpr) || 1));
   resizeChain = resizeChain.then(async () => {
     if (viewport.width === w && viewport.height === h && viewport.dpr === dpr) return;
@@ -544,6 +643,7 @@ async function main() {
   const saved = loadState();
   if (saved) nextTabId = saved.nextSeq;
   log(saved ? `state: ${saved.tabs.length} saved tabs, nextSeq=${saved.nextSeq}, active=${saved.activeId}` : 'state: none (first run)');
+  await launchDisplay();
   launchChromium(!!(saved && saved.tabs.length));
   const ver = await waitForCdp();
   log('chromium up:', ver.Browser);
@@ -630,7 +730,11 @@ function shutdown(sig) {
   try { saveStateNow(); } catch (e) { log('state save error', e.message); }
   shuttingDown = true;
   log(`${sig}: state saved, stopping chromium`);
-  const done = () => process.exit(0);
+  const done = () => {
+    // Chrome first (it owns the profile), then its display.
+    if (xvfbProc && xvfbProc.exitCode === null) xvfbProc.kill('SIGTERM');
+    process.exit(0);
+  };
   if (!chromeProc || chromeProc.exitCode !== null) return done();
   chromeProc.once('exit', done);
   chromeProc.kill('SIGTERM');
@@ -638,4 +742,9 @@ function shutdown(sig) {
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
-main().catch((e) => { console.error(e); chromeProc && chromeProc.kill(); process.exit(1); });
+main().catch((e) => {
+  console.error(e);
+  chromeProc && chromeProc.kill();
+  xvfbProc && xvfbProc.kill();
+  process.exit(1);
+});

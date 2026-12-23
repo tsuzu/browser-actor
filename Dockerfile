@@ -1,6 +1,7 @@
-# Browser actor image for Agent Substrate (ate): Chrome for Testing +
-# 1Password extension + CDP viewer server, all baked in so the actor's
-# golden snapshot is ready immediately (no apt/downloads at boot).
+# Browser actor image for Agent Substrate (ate): Chrome for Testing
+# (headful under Xvfb) + 1Password extension + CDP viewer server, all
+# baked in so the actor's golden snapshot is ready immediately (no
+# apt/downloads at boot).
 FROM node:22-bookworm-slim
 
 ARG CHROME_VERSION=159.0.8154.59
@@ -14,7 +15,7 @@ RUN apt-get update -qq \
       libx11-6 libxcb1 libxext6 libxi6 libxtst6 libglib2.0-0 libdbus-1-3 \
       libfontconfig1 libfreetype6 libharfbuzz0b libpng16-16 libudev1 \
       libvulkan1 libxshmfence1 libgl1 libegl1 libexpat1 libjpeg62-turbo \
-      libwebp7 fonts-liberation fonts-noto-cjk \
+      libwebp7 fonts-liberation fonts-noto-cjk xvfb \
  && rm -rf /var/lib/apt/lists/*
 
 # Chrome for Testing (branded Chrome ignores --load-extension; CfT does not)
