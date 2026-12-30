@@ -29,7 +29,7 @@ workerSelector:
     workload: browser
 containers:
 - name: browser
-  image: ghcr.io/tsuzu/browser-actor@sha256:50d02a4047359b41453fe87fdd48541a3889b1eb941afe3e03ae47899cc9f239
+  image: ghcr.io/tsuzu/browser-actor@sha256:088207dec1a73c3b3f705dfb13bc618db2193d4e134160afe7cf80f86d955787
   wakeupProbe:
     httpGet:
       path: /readyz
