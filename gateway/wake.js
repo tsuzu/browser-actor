@@ -23,6 +23,12 @@
 const { createActor } = require('./actor');
 
 const ACTIVITY_URL = process.env.ACTIVITY_URL || 'http://browser-gateway.browser.svc:8080/api/activity';
+// Tab auto-close runs inside this awake window (actor already resumed
+// for the keepalive) so it causes no extra resume; see tabs.js. The
+// gateway endpoint does not count as user activity, so the suspend
+// decision below is unaffected. Failures are logged, never fatal.
+const TAB_CLOSE_URL = process.env.TAB_CLOSE_URL
+  || ACTIVITY_URL.replace(/\/api\/activity$/, '/api/tabs/close-stale');
 const AWAKE_MS = parseInt(process.env.AWAKE_MS || '180000', 10);
 const RECENT_ACTIVITY_MS = 10 * 60 * 1000;
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -63,6 +69,26 @@ async function checkActivity(opts = {}) {
   return { status: 'unknown', error: lastError ? lastError.message : 'unknown error' };
 }
 
+async function closeStaleTabs(opts = {}) {
+  const url = opts.url || TAB_CLOSE_URL;
+  const fetchFn = opts.fetchFn || fetch;
+  const logFn = opts.log || log;
+  try {
+    const res = await fetchFn(url, { method: 'POST', signal: AbortSignal.timeout(60000) });
+    if (!res.ok) throw new Error(`tab-close endpoint -> ${res.status}`);
+    const s = await res.json();
+    logFn('tab-close', JSON.stringify({
+      tabsBefore: s.tabsBefore, tabsAfter: s.tabsAfter,
+      closed: (s.closed || []).map((c) => `${c.title} <${c.url}> ${c.ageHours}h`),
+      kept: s.kept,
+    }));
+    return s;
+  } catch (e) {
+    logFn('tab-close failed (non-fatal):', e.message);
+    return null;
+  }
+}
+
 async function runWake(opts = {}) {
   const actor = opts.actor || createActor();
   const logFn = opts.log || log;
@@ -75,7 +101,12 @@ async function runWake(opts = {}) {
   logFn('resume done', r.ok ? `${Date.now() - t0}ms` : `failed: ${r.stderr}`);
   if (!r.ok) return { ok: false, suspended: false, reason: 'resume-failed' };
 
-  await sleepFn(awakeMs);
+  // Close long-unused tabs while awake; keep the total awake window
+  // roughly awakeMs so the 1Password keepalive timing is unchanged.
+  const tabClose = opts.closeStaleTabs || (() => closeStaleTabs({ log: logFn }));
+  await tabClose();
+  const remaining = awakeMs - (Date.now() - t0);
+  if (remaining > 0) await sleepFn(remaining);
 
   const activity = await check();
   if (activity.status === 'recent') {
@@ -120,4 +151,4 @@ if (require.main === module) {
     .catch((e) => { log('wake error', e.message); process.exit(1); });
 }
 
-module.exports = { checkActivity, runWake, RECENT_ACTIVITY_MS };
+module.exports = { checkActivity, runWake, closeStaleTabs, RECENT_ACTIVITY_MS };

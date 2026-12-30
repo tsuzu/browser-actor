@@ -82,6 +82,7 @@ function fakeActor() {
 
 const wakeOpts = (actor, checkActivityFn) => ({
   actor, checkActivity: checkActivityFn, sleep: noSleep, awakeMs: 0, log: () => {},
+  closeStaleTabs: async () => null,
 });
 
 test('runWake does NOT suspend when activity is unknown (fail-safe)', async () => {

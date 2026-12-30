@@ -57,9 +57,11 @@ function serveStatic(req, res) {
 // own proxy port, so the router mTLS hop is reused) and open an extension
 // page (popup/options) as a new tab. The viewer has no browser toolbar, so
 // this is how extension UIs are reached.
-function cdpSession(wsPath) {
+function cdpSession(wsPath, internal) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${PORT}${wsPath}`);
+    const ws = internal
+      ? new WebSocket(`ws://127.0.0.1:${PORT}${wsPath}`, { headers: { 'x-browser-internal': '1' } })
+      : new WebSocket(`ws://127.0.0.1:${PORT}${wsPath}`);
     let id = 0; const pend = new Map();
     ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id && pend.has(m.id)) { pend.get(m.id)(m); pend.delete(m.id); } };
     ws.onerror = (e) => reject(new Error('cdp ws error'));
@@ -69,10 +71,20 @@ function cdpSession(wsPath) {
     });
   });
 }
-async function actorJson(p) {
-  const r = await fetch(`http://127.0.0.1:${PORT}${p}`);
+async function actorJson(p, internal) {
+  const r = await fetch(`http://127.0.0.1:${PORT}${p}`,
+    internal ? { headers: { 'x-browser-internal': '1' } } : undefined);
   if (!r.ok) throw new Error(`actor ${p} -> ${r.status}`);
   return r.json();
+}
+// Internal (loopback + header) traffic is the gateway's own housekeeping
+// (tab auto-close): it must not count as user activity, or the hourly
+// wake job would see fresh activity and never suspend. Public traffic
+// arrives via oauth2-proxy from another pod, never loopback.
+function isInternal(req) {
+  const addr = req.socket && req.socket.remoteAddress;
+  return (addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1')
+    && req.headers['x-browser-internal'] === '1';
 }
 async function listExtensions() {
   const targets = await actorJson('/json/list');
@@ -114,6 +126,30 @@ async function handleApi(req, res) {
   if (url.pathname === '/api/activity' && req.method === 'GET') {
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify({ lastActivity }));
+    return true;
+  }
+  // Tab auto-close (see tabs.js). Called by the wake CronJob during the
+  // hourly keepalive window via the cluster-internal service; does not
+  // update lastActivity. ?dryRun=1 reports candidates without closing.
+  if (url.pathname === '/api/tabs/close-stale' && req.method === 'POST') {
+    try {
+      const { closeStaleTabs } = require('./tabs');
+      const summary = await closeStaleTabs({
+        listTargets: () => actorJson('/json/list', true),
+        closeTarget: async (id) => {
+          const r = await fetch(`http://127.0.0.1:${PORT}/json/close/${id}`,
+            { headers: { 'x-browser-internal': '1' } });
+          if (!r.ok) throw new Error(`close -> ${r.status}`);
+        },
+        cdpSession: (p) => cdpSession(p, true),
+      }, { dryRun: url.searchParams.get('dryRun') === '1' });
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(summary));
+    } catch (e) {
+      log('tab-close error', e.message);
+      res.writeHead(502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
     return true;
   }
   if (url.pathname === '/api/extensions' && req.method === 'GET') {
@@ -179,7 +215,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(503, { 'content-type': 'text/plain', 'connection': 'close', 'retry-after': '5' });
     return res.end('actor not running; recovery in progress');
   }
-  lastActivity = Date.now();
+  if (!isInternal(req)) lastActivity = Date.now();
   const headers = { ...req.headers, 'ate-target-actor': TARGET, host: ROUTER_HOST };
   delete headers['x-forwarded-for'];
   const up = https.request(
@@ -259,7 +295,8 @@ function relayUpgrade(up, socket, onActivity) {
 }
 
 server.on('upgrade', async (req, socket, head) => {
-  lastActivity = Date.now();
+  const internal = isInternal(req);
+  if (!internal) lastActivity = Date.now();
   if (!(await ensureResumed())) {
     socket.end('HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\nretry-after: 5\r\n\r\n');
     return;
@@ -272,7 +309,7 @@ server.on('upgrade', async (req, socket, head) => {
     up.write(raw);
     if (head && head.length) up.write(head);
   });
-  relayUpgrade(up, socket, () => { lastActivity = Date.now(); });
+  relayUpgrade(up, socket, internal ? null : () => { lastActivity = Date.now(); });
 });
 
 // Idle suspend: ask the suspend hook (kubectl-ate sidecar) to checkpoint the
