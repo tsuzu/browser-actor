@@ -395,13 +395,31 @@ function scheduleSave() {
 }
 const livePages = () => (context ? context.pages().filter((p) => !p.isClosed()) : []);
 const pageById = (id) => livePages().find((p) => pageIds.get(p) === id) || null;
+// Playwright enables Emulation.setFocusEmulationEnabled on every main
+// frame (crPage FrameSession._initialize) and, as of 1.66.1, that call
+// is NOT gated by connectOverCDP's noDefaults — measured 2026-12-31:
+// with noDefaults alone all background tabs stayed visible/focused
+// with 61fps rAF. Disabling it ourselves restores desktop behaviour:
+// background tabs lose focus and rAF/timers throttle (visibilityState
+// may still read "visible" under Xvfb, but rAF dropped to ~1.5fps in
+// measurement). Playwright re-enables it on navigation, so re-disable
+// on every main-frame navigation. The active tab stays naturally
+// visible/focused without emulation.
+async function disableFocusEmulation(p) {
+  try {
+    const s = await context.newCDPSession(p);
+    await s.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+    await s.detach().catch(() => {});
+  } catch {}
+}
 function registerPage(p, savedId) {
   if (p.__registered) return;
   p.__registered = true;
   if (savedId) pageIds.set(p, savedId);
   tabId(p);
+  disableFocusEmulation(p);
   p.on('close', () => { if (shuttingDown) return; onPageClosed(p); pushTabs(); scheduleSave(); });
-  p.on('framenavigated', (f) => { if (f === p.mainFrame()) pushTabs(); });
+  p.on('framenavigated', (f) => { if (f === p.mainFrame()) { disableFocusEmulation(p); pushTabs(); } });
   p.on('domcontentloaded', () => pushTabs());
   p.on('load', () => pushTabs());
 }
@@ -781,12 +799,13 @@ async function main() {
   // Before Playwright connects / tabs are reconciled, so restored tabs
   // get the extension's content scripts.
   await loadExtension(ver);
-  // noDefaults: Playwright otherwise enables focus emulation on every
-  // page, making all background tabs report visibilityState=visible
-  // with unthrottled rAF/timers (37 renderers, ~5.5GB working set,
-  // OOM-killed at the 6Gi limit 2026-12-31). With noDefaults only the
-  // active tab is visible/focused, like a real desktop; background
-  // tabs get hidden + throttling + Memory Saver discarding.
+  // noDefaults: keep Playwright from overriding the existing
+  // context's download/media defaults. Focus emulation is handled
+  // separately in registerPage() — Playwright 1.66.1 enables it on
+  // every main frame regardless of noDefaults, which kept all
+  // background tabs visible/focused with unthrottled rAF/timers
+  // (37 renderers, ~5.5GB working set, OOM-killed at the 6Gi limit
+  // 2026-12-31).
   browser = await chromium.connectOverCDP(`http://127.0.0.1:${CDP_PORT}`, { noDefaults: true });
   browser.on('disconnected', () => { shuttingDown = true; });
   context = browser.contexts()[0];
