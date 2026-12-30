@@ -781,7 +781,13 @@ async function main() {
   // Before Playwright connects / tabs are reconciled, so restored tabs
   // get the extension's content scripts.
   await loadExtension(ver);
-  browser = await chromium.connectOverCDP(`http://127.0.0.1:${CDP_PORT}`);
+  // noDefaults: Playwright otherwise enables focus emulation on every
+  // page, making all background tabs report visibilityState=visible
+  // with unthrottled rAF/timers (37 renderers, ~5.5GB working set,
+  // OOM-killed at the 6Gi limit 2026-12-31). With noDefaults only the
+  // active tab is visible/focused, like a real desktop; background
+  // tabs get hidden + throttling + Memory Saver discarding.
+  browser = await chromium.connectOverCDP(`http://127.0.0.1:${CDP_PORT}`, { noDefaults: true });
   browser.on('disconnected', () => { shuttingDown = true; });
   context = browser.contexts()[0];
   // Follow pages: the viewer shows the most recently opened page; when it closes, fall back.
