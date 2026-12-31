@@ -22,6 +22,13 @@
   let scaleSetting = (() => { try { const v = localStorage.getItem(SCALE_KEY); return SCALES.includes(v) ? v : '1'; } catch { return '1'; } })();
   let scale = 1; // effective scale currently applied
   const app = $('app'), stage = $('stage'), canvas = $('screen'), ctx = canvas.getContext('2d');
+  // If re-auth dropped the #t=<tab> fragment (rd should preserve it; belt and
+  // braces), restore it before initialHashTab is parsed below.
+  try {
+    const savedHash = sessionStorage.getItem('agentViewer.reauthHash');
+    if (savedHash && !location.hash) history.replaceState(history.state, '', location.pathname + location.search + savedHash);
+    if (savedHash) sessionStorage.removeItem('agentViewer.reauthHash');
+  } catch {}
   const ime = $('ime'), overlay = $('overlay'), keysRow = $('keys');
 
   // ------------------------------------------------------------------ connection
@@ -32,6 +39,7 @@
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
       retry = 0; $('conn').classList.add('ok'); lastSent = null; scheduleResize(0);
+      try { sessionStorage.removeItem(REAUTH_KEY); } catch {}
       // Per-tab URL: on first load, ask for the tab named in #t=<id> (unknown id -> server keeps the current view).
       if (initialHashTab && !hashRequestSent) {
         hashRequestSent = 'pending';
@@ -43,6 +51,7 @@
       $('conn').classList.remove('ok');
       overlay.textContent = 'disconnected — reconnecting…'; overlay.classList.remove('hidden');
       setTimeout(connect, Math.min(5000, 300 * 2 ** retry++));
+      probeAuth();
     };
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
@@ -55,6 +64,41 @@
     };
   }
   function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+  // Session-expiry self-recovery (see reauth.js): a 302 on the /ws handshake is
+  // invisible to WebSocket JS, so probe a gateway-static path (auth-checked by
+  // oauth2-proxy, never resumes the actor). Unauthenticated -> top-level
+  // re-auth preserving #t=<tab>; network/5xx -> plain backoff reconnect.
+  const REAUTH_KEY = 'agentViewer.reauthAt';
+  const REAUTH_HASH_KEY = 'agentViewer.reauthHash';
+  let probing = false;
+  async function probeAuth() {
+    if (probing || !window.Reauth) return;
+    probing = true;
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 5000);
+      let res;
+      try {
+        res = await fetch('/static/keymap.js', { redirect: 'manual', cache: 'no-store', signal: ctl.signal });
+      } finally { clearTimeout(timer); }
+      if (window.Reauth.classifyProbe(res) !== 'unauthenticated') return;
+      let last = 0;
+      try { last = Number(sessionStorage.getItem(REAUTH_KEY)) || 0; } catch {}
+      if (!window.Reauth.shouldRedirect(Date.now(), last)) {
+        overlay.textContent = 'session expired — sign-in pending…'; overlay.classList.remove('hidden');
+        return; // guard: no redirect loop; probing continues, recovers if signed in elsewhere
+      }
+      try {
+        sessionStorage.setItem(REAUTH_KEY, String(Date.now()));
+        if (location.hash) sessionStorage.setItem(REAUTH_HASH_KEY, location.hash);
+      } catch {}
+      overlay.textContent = 'session expired — redirecting to sign in…'; overlay.classList.remove('hidden');
+      location.assign(window.Reauth.startUrl(location));
+    } catch {
+      // network error / abort: not evidence of logout; backoff reconnect stands
+    } finally { probing = false; }
+  }
+
 
   // ------------------------------------------------------------------ frames
   // Binary frame: [u32 headerLen][header JSON {sessionId, metadata}][jpeg bytes]
