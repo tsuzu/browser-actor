@@ -38,6 +38,22 @@ const STATE_FILE = path.join(STATE_DIR, 'tabs.json');
 // the same monitor reports 1920x1080 (4K at 200% scaling) — see
 // applyViewport.
 const SCREEN = { width: 3840, height: 2160 };
+// Layout viewport cap in CSS px (matches the viewer's own clamp). This is
+// deliberately NOT derived from SCREEN: a portrait phone viewer at 50%
+// scale asks for e.g. 804x1360 CSS px at dpr 2, whose height exceeds the
+// virtual monitor's CSS height (2160/2 - chrome UI = 992). Capping the
+// viewport to the monitor truncated only the height, so the canvas filled
+// the width but left a black band below (observed 2027-01-01, badge
+// 804x992 @50%). The metrics override can size the layout viewport beyond
+// the window/monitor; only the window bounds stay within the Xvfb size.
+const MAX_VIEWPORT = 4096;
+// Screencast frame cap in physical px per dimension. Without it a tall
+// viewport at dpr 2 (Fit on a portrait phone: 1280x2280 CSS) would encode
+// 2560x4560 JPEGs. Capping maxWidth/maxHeight scales the frame down
+// (aspect preserved, metadata still reports CSS deviceWidth/Height, so
+// canvas layout and pointer mapping are unaffected) while 804x1360@dpr2
+// (1608x2720) and desktop 3840-wide frames pass through untouched.
+const MAX_FRAME_DIM = 3840;
 const DISPLAY_NUM = 99;
 const DISPLAY = `:${DISPLAY_NUM}`;
 
@@ -512,8 +528,8 @@ async function startScreencast() {
   await current.session.send('Page.startScreencast', {
     format: 'jpeg',
     quality: JPEG_QUALITY,
-    maxWidth: Math.round(width * dpr),
-    maxHeight: Math.round(height * dpr),
+    maxWidth: Math.min(MAX_FRAME_DIM, Math.round(width * dpr)),
+    maxHeight: Math.min(MAX_FRAME_DIM, Math.round(height * dpr)),
     everyNthFrame: 1,
   });
   screencastOn = true;
@@ -560,11 +576,14 @@ async function applyViewport() {
   // window: screen == inner was a headless/automation tell. screenWidth
   // is in CSS px (verified on the test actor: passing 3840 at dpr 2
   // reports screen.width 3840, i.e. an 8K panel), so divide the physical
-  // monitor size by the scale factor.
+  // monitor size by the scale factor. A viewport taller/wider than the
+  // monitor's CSS size (portrait phone at 50%/Fit) would report
+  // inner > screen, which no real window does, so the reported screen
+  // grows to at least the outer window size in that case.
   await s.send('Emulation.setDeviceMetricsOverride', {
     width, height, deviceScaleFactor: dpr, mobile: false,
-    screenWidth: Math.round(SCREEN.width / dpr),
-    screenHeight: Math.round(SCREEN.height / dpr),
+    screenWidth: Math.max(Math.round(SCREEN.width / dpr), width),
+    screenHeight: Math.max(Math.round(SCREEN.height / dpr), height + chromeUiHeight),
     positionX: 0, positionY: 0,
   });
 }
@@ -572,11 +591,12 @@ async function applyViewport() {
 let resizeChain = Promise.resolve();
 function requestResize(w, h, dpr) {
   dpr = Math.max(1, Math.min(3, Number(dpr) || 1));
-  // The window must fit the virtual monitor (in CSS px at this scale
-  // factor) with its browser chrome, so the layout viewport caps at
-  // screen size minus the chrome UI height.
-  w = Math.max(200, Math.min(Math.floor(SCREEN.width / dpr), Math.round(w)));
-  h = Math.max(150, Math.min(Math.floor(SCREEN.height / dpr) - chromeUiHeight, Math.round(h)));
+  // Cap only at a sane CSS size (see MAX_VIEWPORT): the layout viewport
+  // may exceed the virtual monitor's CSS size, e.g. 804x1360 at dpr 2
+  // from a portrait phone at 50% scale. Window bounds are capped to the
+  // Xvfb size separately in applyViewport.
+  w = Math.max(200, Math.min(MAX_VIEWPORT, Math.round(w)));
+  h = Math.max(150, Math.min(MAX_VIEWPORT, Math.round(h)));
   resizeChain = resizeChain.then(async () => {
     if (viewport.width === w && viewport.height === h && viewport.dpr === dpr) return;
     viewport = { width: w, height: h, dpr };
