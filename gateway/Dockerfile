@@ -1,4 +1,5 @@
 FROM node:22-bookworm-slim
+# renovate: datasource=github-releases depName=agent-substrate/substrate
 ARG KUBECTL_ATE_VERSION=v1.1.0
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl \
  && curl -fsSL -o /tmp/kubectl-ate-linux-amd64 \

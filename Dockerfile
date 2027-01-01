@@ -23,7 +23,6 @@ FROM node:22-bookworm-slim
 
 # renovate: datasource=deb depName=google-chrome-stable registryUrl=https://dl.google.com/linux/chrome/deb?suite=stable&components=main&binaryArch=amd64
 ARG CHROME_DEB_VERSION=159.0.8154.112-1
-ARG CHROME_DEB_SHA256=41145cd1d7b45a1e6138cb5dd57af3ceadd500693c011638c9befc8be8cede84
 
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
@@ -42,12 +41,22 @@ RUN apt-get update -qq \
 # (versioned pool URLs exist; the pool also serves a Packages index for
 # Renovate's deb datasource). apt resolves the extra deps CfT did not
 # need (libgtk-3-0, wget, xdg-utils, libcurl variant).
+# The .deb is verified against the SHA256 in Google's Packages index
+# for the pinned version, fetched at build time — a hard-coded SHA
+# ARG cannot follow Renovate's version bumps. The index only lists
+# the current stable, so rebuilding an old commit after Chrome moves
+# on fails here loudly instead of silently shipping another build.
 # Branded Chrome ignores --load-extension (since 137); the 1Password
 # extension is loaded at startup via CDP Extensions.loadUnpacked —
 # see loadExtension() in server.js.
 RUN curl -fsSL -o /tmp/chrome.deb \
       "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_${CHROME_DEB_VERSION}_amd64.deb" \
- && echo "${CHROME_DEB_SHA256}  /tmp/chrome.deb" | sha256sum -c - \
+ && curl -fsSL "https://dl.google.com/linux/chrome/deb/dists/stable/main/binary-amd64/Packages" \
+      | awk -v ver="${CHROME_DEB_VERSION}" 'BEGIN{RS=""} $0 ~ "Package: google-chrome-stable\n" && $0 ~ "Version: " ver "\n" {for(i=1;i<=NF;i++) if($i=="SHA256:") print $(i+1)}' \
+      > /tmp/chrome.sha256 \
+ && test -s /tmp/chrome.sha256 \
+ && echo "$(cat /tmp/chrome.sha256)  /tmp/chrome.deb" | sha256sum -c - \
+ && rm -f /tmp/chrome.sha256 \
  && apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends /tmp/chrome.deb \
  && rm -f /tmp/chrome.deb \
