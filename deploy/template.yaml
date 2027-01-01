@@ -1,5 +1,8 @@
 metadata:
   atespace: browser
+  # v9: v8 + viewport may exceed the virtual monitor's CSS size
+  # (portrait phone at 50%/Fit: 804x1360@dpr2 was height-capped to
+  # 992, leaving a black band under the canvas) — 2027-01-01.
   # v8: v7 + connectOverCDP noDefaults so background tabs are hidden
   # (Playwright focus emulation kept all tabs visible/unthrottled;
   # 37 renderers, ~5.5GB working set, OOM-killed at 6Gi) — 2026-12-31.
@@ -21,15 +24,15 @@ metadata:
   # never deployed to prod (folded into v5). v3: cpu 1500m -> 3000m
   # (2026-12-21). v2: memory 3Gi -> 6Gi (2026-12-18). Templates are
   # immutable; repoint the suspended actor with
-  # `kubectl-ate update actor main -a browser --template browser-v8`
+  # `kubectl-ate update actor main -a browser --template browser-v9`
   # (keeps the durableDir profile, cold-boots, 1Password needs re-unlock).
-  name: browser-v8
+  name: browser-v9
 workerSelector:
   matchLabels:
     workload: browser
 containers:
 - name: browser
-  image: ghcr.io/tsuzu/browser-actor@sha256:088207dec1a73c3b3f705dfb13bc618db2193d4e134160afe7cf80f86d955787
+  image: ghcr.io/tsuzu/browser-actor@sha256:4ee30d93502bea69e6db8dceb7a21f316ee6f11e30454787f416106aab01edd3
   wakeupProbe:
     httpGet:
       path: /readyz
