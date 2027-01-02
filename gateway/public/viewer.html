@@ -27,6 +27,7 @@
     </select>
     <button id="ext" title="Extensions">🧩</button>
     <div id="extmenu" hidden></div>
+    <button id="print" title="Print to PDF (download)">🖨</button>
     <button id="fs" title="Fullscreen">⛶</button>
     <span id="conn" class="dot" title="connection"></span>
     <span class="brk" aria-hidden="true"></span>
@@ -43,6 +44,8 @@
     <canvas id="screen"></canvas>
     <div id="overlay">connecting…</div>
     <div id="hint" role="status" aria-live="polite" hidden></div>
+    <div id="toasts" aria-live="polite"></div>
+    <div id="modal" hidden><div id="modalbox" role="alertdialog" aria-modal="true"></div></div>
   </div>
   <!-- IME capture field: Safari composes Japanese here; only committed text is sent. -->
   <textarea id="ime" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="keyboard input" placeholder="Long-press here → Paste (or ⌘V)"></textarea>

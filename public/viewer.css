@@ -83,3 +83,29 @@ body { position: fixed; inset: 0; -webkit-user-select: none; user-select: none; 
 #tabs .t-close:hover { background: rgba(255,255,255,.15); }
 @media (max-width: 640px) { #tabs .tab { max-width: 150px; } }
 @media (pointer: coarse) { #tabs .t-close { width: 30px; height: 30px; } }
+
+/* Hardening UI: modal (JS dialog / Basic auth / file chooser) + toasts
+   (blocked-API notices, downloads). Above canvas/IME, below nothing. */
+#toasts { position: absolute; right: 10px; bottom: 12px; z-index: 70; display: flex; flex-direction: column;
+  gap: 6px; max-width: min(420px, 92%); }
+.toast { background: rgba(17,24,39,.95); color: #f9fafb; font: 13px/1.4 -apple-system, system-ui, sans-serif;
+  padding: 9px 12px; border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,.5); word-break: break-word; }
+.toast a { color: #93c5fd; font-weight: 600; }
+.toast button { float: right; background: none; border: 0; color: #9ca3af; font-size: 15px; cursor: pointer; padding: 0 0 0 8px; }
+#modal { position: absolute; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center;
+  background: rgba(0,0,0,.55); padding: 16px; box-sizing: border-box; }
+#modal[hidden] { display: none; }
+#modalbox { box-sizing: border-box; background: #1f2937; color: #f9fafb; border-radius: 12px; padding: 18px; width: min(440px, 100%);
+  box-shadow: 0 12px 40px rgba(0,0,0,.6); font: 15px/1.45 -apple-system, system-ui, sans-serif; }
+#modalbox h3 { margin: 0 0 6px; font-size: 16px; }
+#modalbox .m-host { color: #9ca3af; font-size: 12px; margin-bottom: 10px; word-break: break-all; }
+#modalbox .m-msg { white-space: pre-wrap; word-break: break-word; max-height: 40vh; overflow-y: auto; margin-bottom: 12px; }
+#modalbox input[type="text"], #modalbox input[type="password"] { width: 100%; box-sizing: border-box; font-size: 16px;
+  padding: 8px; margin-bottom: 10px; border-radius: 6px; border: 1px solid #4b5563; background: #111827; color: #f9fafb; }
+#modalbox input[type="file"] { width: 100%; margin-bottom: 12px; font-size: 14px; }
+#modalbox .m-btns { display: flex; justify-content: flex-end; gap: 8px; }
+#modalbox .m-btns button { font-size: 15px; padding: 8px 18px; border: 0; border-radius: 6px; cursor: pointer;
+  background: #374151; color: #fff; min-height: 40px; }
+#modalbox .m-btns button.primary { background: #2563eb; }
+#modalbox .m-btns button:disabled { opacity: .5; }
+#modalbox .m-note { color: #9ca3af; font-size: 12px; margin-top: 8px; }

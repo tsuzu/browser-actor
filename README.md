@@ -46,3 +46,71 @@ oauth2-proxy as a healthy keep-alive connection, and later requests
 reused on it bypass the `ate-target-actor` injection and 404 forever.
 
 Tests: `cd gateway && node --test`.
+
+## Browser-UI hardening
+
+The viewer sees only the page (screencast) and injects input via CDP, so
+anything Chrome renders as browser UI is invisible and unclickable.
+Measured on browser-v9 (2027-01-02, disposable pod): `window.print()`
+froze the page; WebAuthn hybrid/conditional, Notification, geolocation,
+`getDisplayMedia`, MIDI, USB and clipboard-read left promises pending;
+JS dialogs were auto-dismissed silently (`confirm` → false); file
+choosers were cancelled silently; Basic auth failed with
+`ERR_INVALID_AUTH_CREDENTIALS`; downloads landed in the actor's
+`~/Downloads`, unreachable from the viewer and lost on cold boot.
+
+`hardening.js` + the hardening manager in `server.js` close these
+structurally:
+
+- **Init-script guard** (every frame, idempotent): WebAuthn is
+  deliberately not rejected or capability-masked — every public-key
+  `navigator.credentials.get/create`, including hybrid transport,
+  conditional mediation and cross-platform attachment, goes to
+  Chrome/1Password as the passkey provider, and
+  `PublicKeyCredential` capability reporting is left untouched.
+  FedCM, WebOTP, digital credentials, display capture, File System
+  Access pickers, Bluetooth/USB/serial/HID device pickers, the
+  payment sheet, Document PiP, EyeDropper and pointer lock are
+  rejected immediately because their browser UI cannot be shown.
+  `window.print()` reroutes to a server-generated PDF download.
+  External-protocol (`mailto:`, app schemes) clicks and `window.open`
+  are blocked. Every block shows a viewer toast.
+- **Viewer modals**: JS dialogs (`alert`/`confirm`/`prompt`/
+  `beforeunload`), Basic/proxy auth (CDP Fetch intercepting Document
+  requests only, so subresources and cache behaviour are untouched), and
+  file choosers (the viewer uploads the chosen file, ≤50MB, chunked over
+  the viewer WebSocket) are shown in the viewer and answered there.
+  With no viewer connected — or on timeout (60s dialog / 120s auth /
+  180s chooser), or 10s after the last viewer disconnects — they settle
+  to the safe default (dismiss/cancel; `beforeunload` accepts) instead
+  of freezing the page. Pending modals are replayed to a reconnecting
+  viewer.
+- **Downloads** are saved under `/data/downloads` (durable, pruned after
+  7 days / 2GB) and offered to the viewer as a toast linking
+  `/download/<id>`. The toolbar 🖨 button and Ctrl/Cmd+P produce a PDF
+  of the current page the same way; Ctrl/Cmd+S saves MHTML.
+- **Permissions**: notifications, geolocation, camera, microphone,
+  clipboard-read, display capture, sensors, MIDI, local fonts, window
+  management, storage access, etc. are denied per origin via
+  `Browser.setPermission` on frame navigation (clipboard-write stays
+  allowed so copy buttons work). Denials persist as profile content
+  settings and can be undone per-site in `chrome://settings`.
+- **Profile prefs** seeded before each cold boot: Chrome password
+  manager / autofill / translate off (1Password is the credential
+  store), downloads never prompt and go to `/data/downloads`, popups
+  and multiple downloads allowed so their prompts cannot block.
+
+Kill switch: `BROWSER_HARDENING=off` (env is template-fixed, so flipping
+it is a template change = cold boot + 1Password re-unlock, like any
+actor change). `/testpage` section 5 exercises all of the above;
+`/testpage-auth` is a Basic-auth probe target (`test`/`test`).
+
+Tests: `npm test` (guard units) and `cd gateway && npm test`.
+
+Residual: an agent driving the same browser through its own Playwright
+`connectOverCDP` connection without dialog/auth handlers will still
+auto-dismiss dialogs and cancel auth before the viewer can answer
+(Playwright does this per connection; measured 2027-01-02). The viewer
+modal closes itself when that happens, and downloads are adopted from
+`/data/downloads` even if the download event went to the other
+connection. Manual browsing and raw-CDP agents get the full modal flow.

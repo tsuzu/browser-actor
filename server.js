@@ -13,7 +13,9 @@ const fs = require('fs');
 const path = require('path');
 const net = require('net');
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const WebSocket = require('ws');
+const hardening = require('./hardening');
 const { WebSocketServer } = WebSocket;
 const { chromium } = require('playwright-core');
 
@@ -31,6 +33,16 @@ const START_URL = process.env.START_URL || 'about:blank';
 const JPEG_QUALITY = parseInt(process.env.JPEG_QUALITY || '70', 10);
 const STATE_DIR = process.env.STATE_DIR || '/data/state';
 const STATE_FILE = path.join(STATE_DIR, 'tabs.json');
+// Browser-UI hardening (see hardening.js): permission/print/dialog/
+// file-chooser/download handling so invisible browser UI can never
+// freeze a page or silently swallow an action. WebAuthn is left to
+// 1Password. Kill switch for emergencies: BROWSER_HARDENING=off
+// (template change = cold boot).
+const HARDENING = process.env.BROWSER_HARDENING !== 'off';
+const GUARD_BINDING = '__bh_' + crypto.randomBytes(8).toString('hex');
+const DOWNLOAD_DIR = process.env.DOWNLOAD_DIR || '/data/downloads';
+const UPLOAD_TMP_DIR = path.join(path.dirname(STATE_DIR), 'tmp-uploads');
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 // Virtual monitor the headful window lives on (physical px). Pages must
 // report this monitor as screen.width/height no matter what size the
 // viewer window is, like a real 4K display; the browser window itself is
@@ -162,6 +174,54 @@ function seedLanguagePrefs() {
   } catch (e) {
     // Language is a fingerprint nicety; never block boot on it.
     log('language seed failed (continuing):', e.message);
+  }
+}
+
+
+// Hardening prefs, merged into the profile before every cold boot (see
+// hardening.js). Chrome's own password manager / autofill / translate
+// bubbles render in browser UI the viewer cannot see; 1Password is the
+// credential store here, so they are turned off rather than left to pop
+// up invisibly. Downloads must never prompt for a location, and popups /
+// multiple downloads are allowed so their permission prompts cannot
+// block a flow (popups become tabs the viewer follows). Notification /
+// geolocation / camera / mic default to blocked as a belt to the
+// per-origin Browser.setPermission denial in the hardening manager.
+// Only these keys are forced; everything else in the profile is left
+// alone, and an unparseable profile is never clobbered.
+function seedHardeningPrefs() {
+  if (!HARDENING) return;
+  try {
+    fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+    const prefPath = path.join(PROFILE_DIR, 'Default', 'Preferences');
+    let prefs = {};
+    if (fs.existsSync(prefPath)) prefs = JSON.parse(fs.readFileSync(prefPath, 'utf8'));
+    prefs.credentials_enable_service = false;
+    prefs.profile = {
+      ...(prefs.profile || {}),
+      password_manager_enabled: false,
+      default_content_setting_values: {
+        ...((prefs.profile || {}).default_content_setting_values || {}),
+        notifications: 2,
+        geolocation: 2,
+        media_stream_camera: 2,
+        media_stream_mic: 2,
+        midi_sysex: 2,
+        sensors: 2,
+        automatic_downloads: 1,
+        popups: 1,
+      },
+    };
+    prefs.autofill = { ...(prefs.autofill || {}), profile_enabled: false, credit_card_enabled: false };
+    prefs.download = { ...(prefs.download || {}), prompt_for_download: false, default_directory: DOWNLOAD_DIR };
+    prefs.translate = { ...(prefs.translate || {}), enabled: false };
+    fs.mkdirSync(path.dirname(prefPath), { recursive: true });
+    const tmp = prefPath + '.tmp-hardening-seed';
+    fs.writeFileSync(tmp, JSON.stringify(prefs));
+    fs.renameSync(tmp, prefPath);
+    log('seeded hardening prefs (password manager/autofill/translate off, downloads ->', DOWNLOAD_DIR + ')');
+  } catch (e) {
+    log('hardening prefs seed failed (continuing):', e.message);
   }
 }
 
@@ -435,6 +495,16 @@ function registerPage(p, savedId) {
   tabId(p);
   disableFocusEmulation(p);
   p.on('close', () => { if (shuttingDown) return; onPageClosed(p); pushTabs(); scheduleSave(); });
+  if (HARDENING) {
+    // Registering a dialog listener disables Playwright's silent
+    // auto-dismiss; onDialog always settles (viewer answer, safe
+    // default with no viewer, or timeout) so pages never freeze.
+    p.on('dialog', (d) => onDialog(p, d));
+    p.on('filechooser', (fc) => onFileChooser(p, fc));
+    p.on('download', (dl) => onDownload(p, dl));
+    p.on('framenavigated', (f) => denyPermissionsForUrl(f.url()));
+    setupAuthInterception(p);
+  }
   p.on('framenavigated', (f) => { if (f === p.mainFrame()) { disableFocusEmulation(p); pushTabs(); } });
   p.on('domcontentloaded', () => pushTabs());
   p.on('load', () => pushTabs());
@@ -463,6 +533,470 @@ async function sendTabs() {
   scheduleSave(); // open / close / navigate / title / active change -> persist
 }
 setInterval(pushTabs, 2000).unref();
+
+// ---------------------------------------------------------------- hardening manager
+// Viewer-visible handling for everything Chrome would otherwise show as
+// invisible browser UI (see hardening.js for the measured v9 behaviour).
+// Pending modals (JS dialog / Basic auth / file chooser) are broadcast to
+// viewers and answered over the viewer WebSocket; with no viewer
+// connected they resolve immediately to the safe default (dismiss /
+// cancel) instead of freezing the page, and a timeout does the same if
+// a connected viewer never answers.
+const pendingDialogs = new Map(); // id -> {dialog, page, payload, timer}
+const pendingAuth = new Map(); // id -> {session, requestId, payload, timer}
+const pendingChoosers = new Map(); // id -> {chooser, page, payload, timer, upload}
+const downloads = new Map(); // id -> {id, filename, size, created, file}
+const deniedOrigins = new Set();
+const noticeThrottle = new Map();
+const authAttempts = new Map(); // page+origin -> {count, at}
+let browserCdpSession = null;
+const newId = () => crypto.randomBytes(8).toString('hex');
+
+function notice(message, level = 'warn') {
+  log('notice:', message);
+  broadcast({ type: 'notice', level, message });
+}
+function throttledNotice(key, message) {
+  const now = Date.now();
+  if (now - (noticeThrottle.get(key) || 0) < 10000) return;
+  if (noticeThrottle.size > 200) noticeThrottle.clear();
+  noticeThrottle.set(key, now);
+  notice(message);
+}
+function hostOf(url) {
+  try { return new URL(url).hostname; } catch { return ''; }
+}
+
+// Per-origin permission denial. Browser.setPermission needs an explicit
+// origin (without one it silently does nothing — measured 2027-01-02),
+// so every frame navigation denies the hardening list for that origin.
+// The denial persists in the profile as a content setting; it can be
+// undone per-site in chrome://settings if ever needed.
+async function denyPermissionsForUrl(url) {
+  if (!HARDENING || !browser) return;
+  let origin;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+    origin = u.origin;
+  } catch { return; }
+  if (deniedOrigins.has(origin)) return;
+  deniedOrigins.add(origin);
+  try {
+    if (!browserCdpSession) browserCdpSession = await browser.newBrowserCDPSession();
+    for (const name of hardening.DENY_PERMISSIONS) {
+      await browserCdpSession.send('Browser.setPermission', {
+        permission: { name }, setting: 'denied', origin,
+      }).catch((e) => log('setPermission failed', name, origin, e.message));
+    }
+  } catch (e) {
+    deniedOrigins.delete(origin); // retry on a later navigation
+    browserCdpSession = null;
+    log('permission denial failed for', origin, e.message);
+  }
+}
+
+// --- JS dialogs -----------------------------------------------------------
+function settleDialog(id, accept, promptText, why) {
+  const entry = pendingDialogs.get(id);
+  if (!entry) return;
+  pendingDialogs.delete(id);
+  clearTimeout(entry.timer);
+  const { dialog } = entry;
+  const done = accept
+    ? dialog.accept(promptText == null ? undefined : String(promptText).slice(0, 10000))
+    : dialog.dismiss();
+  Promise.resolve(done).catch(() => {});
+  log('dialog', entry.payload.kind, accept ? 'accepted' : 'dismissed', why || '');
+  broadcast({ type: 'dialogResolved', id });
+}
+function onDialog(page, dialog) {
+  const kind = dialog.type(); // alert | confirm | prompt | beforeunload
+  const id = newId();
+  const payload = {
+    type: 'dialog', id, kind,
+    message: String(dialog.message() || '').slice(0, 2000),
+    defaultValue: String(dialog.defaultValue() || '').slice(0, 500),
+    host: hostOf(page.url()), tabId: pageIds.get(page) || null,
+  };
+  if (!viewers.size) {
+    // Nobody can answer: safe default now, never freeze the page.
+    // beforeunload accepts so navigation/close is not trapped.
+    const accept = kind === 'beforeunload';
+    Promise.resolve(accept ? dialog.accept() : dialog.dismiss()).catch(() => {});
+    log('dialog', kind, accept ? 'accepted' : 'dismissed', '(no viewer)');
+    return;
+  }
+  const timer = setTimeout(() => {
+    settleDialog(id, kind === 'beforeunload', undefined, '(timeout)');
+    throttledNotice('dialog-timeout', 'ダイアログへの応答がなかったため自動で閉じました');
+  }, 60000);
+  pendingDialogs.set(id, { dialog, page, payload, timer });
+  broadcast(payload);
+}
+
+// --- Basic / proxy auth (CDP Fetch, Document requests only) --------------
+// Playwright auto-cancels auth dialogs (ERR_INVALID_AUTH_CREDENTIALS),
+// making Basic-auth sites unusable. Intercepting only Document requests
+// keeps subresources (and their cache behaviour) untouched while letting
+// the viewer supply credentials. Passwords are never logged.
+// A dialog/auth prompt can be settled by someone else (an agent's
+// Playwright connection auto-dismisses dialogs and cancels auth when it
+// has no handlers). When that happens the viewer modal must close too,
+// not sit stale until timeout.
+function settleDialogExternal(page) {
+  for (const [id, e] of [...pendingDialogs]) {
+    if (e.page !== page) continue;
+    pendingDialogs.delete(id);
+    clearTimeout(e.timer);
+    log('dialog', e.payload.kind, 'closed externally');
+    broadcast({ type: 'dialogResolved', id });
+  }
+}
+function settleAuthExternal(page, frameId) {
+  for (const [id, e] of [...pendingAuth]) {
+    if (e.page !== page || (frameId && e.frameId && e.frameId !== frameId)) continue;
+    pendingAuth.delete(id);
+    clearTimeout(e.timer);
+    log('auth settled externally');
+    broadcast({ type: 'authResolved', id });
+  }
+}
+async function setupAuthInterception(page) {
+  if (!HARDENING) return;
+  let session;
+  try {
+    session = await context.newCDPSession(page);
+    session.on('Page.javascriptDialogClosed', () => settleDialogExternal(page));
+    session.on('Page.lifecycleEvent', (ev) => {
+      if (ev.name === 'load') settleAuthExternal(page, ev.frameId);
+    });
+    await session.send('Page.enable').catch(() => {});
+    await session.send('Page.setLifecycleEventsEnabled', { enabled: true }).catch(() => {});
+    session.on('Fetch.requestPaused', (ev) => {
+      session.send('Fetch.continueRequest', { requestId: ev.requestId }).catch(() => {});
+    });
+    session.on('Fetch.authRequired', (ev) => onAuthRequired(page, session, ev));
+    await session.send('Fetch.enable', {
+      handleAuthRequests: true,
+      patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Request' }],
+    });
+    page.once('close', () => { session.detach().catch(() => {}); });
+  } catch (e) {
+    log('auth interception setup failed:', e.message);
+    if (session) session.detach().catch(() => {});
+  }
+}
+function settleAuth(id, credentials, why) {
+  const entry = pendingAuth.get(id);
+  if (!entry) return;
+  pendingAuth.delete(id);
+  clearTimeout(entry.timer);
+  const authChallengeResponse = credentials
+    ? { response: 'ProvideCredentials', username: credentials.username, password: credentials.password }
+    : { response: 'CancelAuth' };
+  entry.session.send('Fetch.continueWithAuth', { requestId: entry.requestId, authChallengeResponse })
+    .catch(() => {});
+  log('auth', credentials ? 'credentials supplied' : 'cancelled', why || '');
+  broadcast({ type: 'authResolved', id });
+}
+function onAuthRequired(page, session, ev) {
+  const challenge = ev.authChallenge || {};
+  const origin = challenge.origin || '';
+  const key = (pageIds.get(page) || '') + '|' + origin;
+  const prev = authAttempts.get(key);
+  const count = prev && Date.now() - prev.at < 120000 ? prev.count + 1 : 1;
+  authAttempts.set(key, { count, at: Date.now() });
+  if (!viewers.size || count > 3) {
+    session.send('Fetch.continueWithAuth', {
+      requestId: ev.requestId, authChallengeResponse: { response: 'CancelAuth' },
+    }).catch(() => {});
+    log('auth cancelled', !viewers.size ? '(no viewer)' : '(too many attempts)', origin);
+    if (count > 3) throttledNotice('auth-attempts', `Basic認証の試行回数が上限に達したため中止しました（${hostOf(origin)}）`);
+    return;
+  }
+  const id = newId();
+  const payload = {
+    type: 'auth', id, origin, host: hostOf(origin),
+    realm: String(challenge.realm || '').slice(0, 200),
+    scheme: String(challenge.scheme || 'basic'),
+    attempt: count, tabId: pageIds.get(page) || null,
+  };
+  const timer = setTimeout(() => settleAuth(id, null, '(timeout)'), 120000);
+  pendingAuth.set(id, { session, requestId: ev.requestId, payload, timer, page, frameId: ev.frameId });
+  broadcast(payload);
+}
+
+// --- File chooser (viewer uploads the chosen file) ------------------------
+function settleChooser(id, files, why) {
+  const entry = pendingChoosers.get(id);
+  if (!entry) return;
+  pendingChoosers.delete(id);
+  clearTimeout(entry.timer);
+  Promise.resolve(entry.chooser.setFiles(files || [])).catch(() => {});
+  log('filechooser', files && files.length ? `set ${files.length} file(s)` : 'cancelled', why || '');
+  broadcast({ type: 'fileChooserResolved', id });
+  if (entry.upload && entry.upload.dir) {
+    const dir = entry.upload.dir;
+    // Chrome reads the files asynchronously; clean up well after.
+    setTimeout(() => fs.rm(dir, { recursive: true, force: true }, () => {}), 60000).unref();
+  }
+}
+function onFileChooser(page, chooser) {
+  const id = newId();
+  const payload = {
+    type: 'fileChooser', id, multiple: !!chooser.isMultiple(),
+    host: hostOf(page.url()), tabId: pageIds.get(page) || null,
+  };
+  if (!viewers.size) {
+    Promise.resolve(chooser.setFiles([])).catch(() => {});
+    log('filechooser cancelled (no viewer)');
+    return;
+  }
+  const timer = setTimeout(() => {
+    settleChooser(id, [], '(timeout)');
+    throttledNotice('chooser-timeout', 'ファイル選択への応答がなかったためキャンセルしました');
+  }, 180000);
+  pendingChoosers.set(id, { chooser, page, payload, timer, upload: null });
+  broadcast(payload);
+}
+function handleFileUpload(ws, msg) {
+  const entry = pendingChoosers.get(String(msg.id || ''));
+  if (!entry) return;
+  if (msg.type === 'fileChooserCancel') return settleChooser(msg.id, [], '(viewer)');
+  if (msg.type === 'fileUploadStart') {
+    const files = Array.isArray(msg.files) ? msg.files.slice(0, 20) : [];
+    const total = files.reduce((a, f) => a + (Number(f.size) || 0), 0);
+    if (!files.length || total > MAX_UPLOAD_BYTES || (!entry.payload.multiple && files.length > 1)) {
+      notice(`アップロードを受け付けられませんでした（上限 ${Math.round(MAX_UPLOAD_BYTES / 1048576)}MB）`);
+      return settleChooser(msg.id, [], '(rejected upload)');
+    }
+    const dir = path.join(UPLOAD_TMP_DIR, msg.id);
+    fs.mkdirSync(dir, { recursive: true });
+    const seen = new Set();
+    entry.upload = {
+      dir, received: 0,
+      files: files.map((f) => {
+        let name = hardening.sanitizeFilename(f.name, 'upload');
+        while (seen.has(name)) name = '_' + name;
+        seen.add(name);
+        return { name, size: Number(f.size) || 0, file: path.join(dir, name) };
+      }),
+    };
+    for (const f of entry.upload.files) fs.writeFileSync(f.file, '');
+    if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'fileUploadReady', id: msg.id }));
+    return;
+  }
+  if (!entry.upload) return;
+  if (msg.type === 'fileUploadChunk') {
+    const f = entry.upload.files[Number(msg.index)];
+    if (!f || typeof msg.data !== 'string' || msg.data.length > 1024 * 1024) return;
+    const buf = Buffer.from(msg.data, 'base64');
+    entry.upload.received += buf.length;
+    if (entry.upload.received > MAX_UPLOAD_BYTES) return settleChooser(msg.id, [], '(upload too large)');
+    fs.appendFileSync(f.file, buf);
+    return;
+  }
+  if (msg.type === 'fileUploadEnd') {
+    const ok = entry.upload.files.every((f) => {
+      try { return fs.statSync(f.file).size === f.size; } catch { return false; }
+    });
+    if (!ok) {
+      notice('アップロードが不完全だったためファイル選択をキャンセルしました');
+      return settleChooser(msg.id, [], '(incomplete upload)');
+    }
+    return settleChooser(msg.id, entry.upload.files.map((f) => f.file), '(viewer upload)');
+  }
+}
+
+// --- Downloads -------------------------------------------------------------
+function registerDownload(filename, file, size) {
+  const id = path.basename(file).split('__')[0];
+  const entry = { id, filename, size, created: Date.now(), file };
+  downloads.set(id, entry);
+  broadcast({ type: 'download', id, filename, size });
+  pruneDownloads();
+  return entry;
+}
+async function onDownload(page, download) {
+  const filename = hardening.sanitizeFilename(download.suggestedFilename());
+  const id = newId();
+  const dest = path.join(DOWNLOAD_DIR, `${id}__${filename}`);
+  try {
+    fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+    await download.saveAs(dest);
+    const failure = await download.failure().catch(() => null);
+    if (failure) throw new Error(String(failure));
+    const size = fs.statSync(dest).size;
+    log('download saved', filename, size, 'bytes from', hostOf(page.url()));
+    registerDownload(filename, dest, size);
+  } catch (e) {
+    log('download failed', filename, e.message);
+    notice(`ダウンロードに失敗しました: ${filename}`);
+    fs.rm(dest, { force: true }, () => {});
+  }
+}
+function scanDownloads() {
+  try {
+    fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+    for (const name of fs.readdirSync(DOWNLOAD_DIR)) {
+      const m = /^([0-9a-f]{16})__(.+)$/.exec(name);
+      if (!m) continue;
+      const file = path.join(DOWNLOAD_DIR, name);
+      try {
+        const st = fs.statSync(file);
+        if (st.isFile()) downloads.set(m[1], { id: m[1], filename: m[2], size: st.size, created: st.mtimeMs, file });
+      } catch {}
+    }
+  } catch (e) { log('download scan failed:', e.message); }
+}
+const orphanSeen = new Map(); // filename -> {size, at}
+function adoptOrphanDownloads() {
+  if (!HARDENING) return;
+  let names;
+  try { names = fs.readdirSync(DOWNLOAD_DIR); } catch { return; }
+  for (const name of names) {
+    if (/^[0-9a-f]{16}__/.test(name) || name.startsWith('.')
+      || /\.(crdownload|tmp|part)$/i.test(name)) continue;
+    const file = path.join(DOWNLOAD_DIR, name);
+    let st;
+    try { st = fs.statSync(file); } catch { continue; }
+    if (!st.isFile()) continue;
+    const prev = orphanSeen.get(name);
+    if (!prev || prev.size !== st.size) {
+      orphanSeen.set(name, { size: st.size, at: Date.now() });
+      continue;
+    }
+    if (Date.now() - prev.at < 2000) continue; // still settling
+    orphanSeen.delete(name);
+    const filename = hardening.sanitizeFilename(name);
+    const dest = path.join(DOWNLOAD_DIR, `${newId()}__${filename}`);
+    try {
+      fs.renameSync(file, dest);
+      log('download adopted from directory', filename, st.size, 'bytes');
+      registerDownload(filename, dest, st.size);
+    } catch (e) { log('download adopt failed', name, e.message); }
+  }
+}
+function pruneDownloads() {
+  const WEEK = 7 * 24 * 3600 * 1000;
+  const MAX_TOTAL = 2 * 1024 * 1024 * 1024;
+  const entries = [...downloads.values()].sort((a, b) => a.created - b.created);
+  let total = entries.reduce((a, e) => a + e.size, 0);
+  for (const e of entries) {
+    if (Date.now() - e.created > WEEK || total > MAX_TOTAL) {
+      downloads.delete(e.id);
+      total -= e.size;
+      fs.rm(e.file, { force: true }, () => {});
+    }
+  }
+}
+
+// --- Print / save-page as viewer downloads --------------------------------
+const printingPages = new WeakSet();
+async function printPageToDownload(page) {
+  if (!page || page.isClosed() || printingPages.has(page)) return;
+  printingPages.add(page);
+  let session = null;
+  try {
+    session = await context.newCDPSession(page);
+    const { data } = await session.send('Page.printToPDF', {
+      printBackground: true, preferCSSPageSize: true, transferMode: 'ReturnAsBase64',
+    });
+    const buf = Buffer.from(data, 'base64');
+    let title = '';
+    try { title = await page.title(); } catch {}
+    const filename = hardening.sanitizeFilename(title || hostOf(page.url()) || 'page', 'page')
+      .replace(/\.pdf$/i, '') + '.pdf';
+    fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+    const dest = path.join(DOWNLOAD_DIR, `${newId()}__${filename}`);
+    fs.writeFileSync(dest, buf);
+    log('print PDF created', filename, buf.length, 'bytes');
+    registerDownload(filename, dest, buf.length);
+  } catch (e) {
+    log('print PDF failed:', e.message);
+    notice('印刷用PDFの作成に失敗しました');
+  } finally {
+    printingPages.delete(page);
+    if (session) session.detach().catch(() => {});
+  }
+}
+async function savePageToDownload(page) {
+  if (!page || page.isClosed()) return;
+  let session = null;
+  try {
+    session = await context.newCDPSession(page);
+    const { data } = await session.send('Page.captureSnapshot', { format: 'mhtml' });
+    const buf = Buffer.from(data, 'utf8');
+    let title = '';
+    try { title = await page.title(); } catch {}
+    const filename = hardening.sanitizeFilename(title || hostOf(page.url()) || 'page', 'page')
+      .replace(/\.mht(ml)?$/i, '') + '.mhtml';
+    fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+    const dest = path.join(DOWNLOAD_DIR, `${newId()}__${filename}`);
+    fs.writeFileSync(dest, buf);
+    log('page snapshot saved', filename, buf.length, 'bytes');
+    registerDownload(filename, dest, buf.length);
+  } catch (e) {
+    log('save page failed:', e.message);
+    notice('ページ保存に失敗しました');
+  } finally {
+    if (session) session.detach().catch(() => {});
+  }
+}
+
+// Guard binding: blocked-API notices and window.print() rerouting.
+async function onGuardNotify(source, payload) {
+  const kind = payload && payload.kind;
+  const host = String((payload && payload.host) || '');
+  const detail = String((payload && payload.detail) || '');
+  if (kind === 'print') return printPageToDownload(source.page);
+  const make = hardening.BLOCK_MESSAGES[kind];
+  if (make) throttledNotice(kind + '|' + host, make(host, detail));
+  log('guard blocked', kind, 'on', host || '(no host)');
+}
+
+async function setupHardening() {
+  if (!HARDENING) { log('hardening disabled (BROWSER_HARDENING=off)'); return; }
+  scanDownloads();
+  pruneDownloads();
+  setInterval(adoptOrphanDownloads, 3000).unref();
+  try {
+    fs.watch(DOWNLOAD_DIR, () => setTimeout(adoptOrphanDownloads, 500).unref());
+  } catch {}
+  const script = hardening.guardScript({ bindingName: GUARD_BINDING });
+  try {
+    await context.exposeBinding(GUARD_BINDING, onGuardNotify);
+  } catch (e) { log('guard binding failed:', e.message); }
+  try {
+    await context.addInitScript(script);
+  } catch (e) { log('guard init script failed:', e.message); }
+  // Pages Chromium already restored do not get the init script; inject
+  // into them directly (idempotent) and deny their origins' permissions.
+  for (const p of context.pages()) {
+    denyPermissionsForUrl(p.url());
+    p.evaluate(script).catch(() => {});
+  }
+  log('hardening on; webauthn left to 1Password');
+}
+
+// When the last viewer goes away, pending modals would freeze their
+// pages until timeout; settle them to the safe default after a grace
+// period that covers a quick reconnect.
+let viewerGoneTimer = null;
+function onViewersChanged() {
+  if (viewers.size) { clearTimeout(viewerGoneTimer); return; }
+  clearTimeout(viewerGoneTimer);
+  viewerGoneTimer = setTimeout(() => {
+    if (viewers.size) return;
+    for (const [id, e] of [...pendingDialogs]) {
+      settleDialog(id, e.payload.kind === 'beforeunload', undefined, '(viewer gone)');
+    }
+    for (const id of [...pendingAuth.keys()]) settleAuth(id, null, '(viewer gone)');
+    for (const id of [...pendingChoosers.keys()]) settleChooser(id, [], '(viewer gone)');
+  }, 10000);
+  viewerGoneTimer.unref();
+}
 
 // attachTo is serialized: a tab switch, follow-newest and close-fallback can never interleave.
 let attachChain = Promise.resolve();
@@ -616,7 +1150,22 @@ function requestResize(w, h, dpr) {
 async function handleViewerMessage(ws, msg) {
   if (msg.type === 'ack') return ackFrame(msg.sessionId);
   if (msg.type === 'resize') return requestResize(msg.width, msg.height, msg.dpr);
+  if (msg.type === 'dialogResponse') {
+    return settleDialog(String(msg.id || ''), !!msg.accept, msg.promptText, '(viewer)');
+  }
+  if (msg.type === 'authResponse') {
+    const creds = msg.cancel ? null : {
+      username: String(msg.username || '').slice(0, 500),
+      password: String(msg.password || '').slice(0, 500),
+    };
+    return settleAuth(String(msg.id || ''), creds, '(viewer)');
+  }
+  if (msg.type === 'fileChooserCancel' || msg.type.startsWith('fileUpload')) {
+    return handleFileUpload(ws, msg);
+  }
   if (!current) return;
+  if (msg.type === 'print') return printPageToDownload(current.page);
+  if (msg.type === 'savePage') return savePageToDownload(current.page);
   const s = current.session;
   switch (msg.type) {
     case 'mouse':
@@ -756,6 +1305,30 @@ const server = http.createServer((req, res) => {
     if (cdp.denied) { res.writeHead(401); return res.end('bad token'); }
     return proxyCdpHttp(req, res, cdp.upstream, cdp.prefix);
   }
+  const dlm = url.pathname.match(/^\/download\/([0-9a-f]{16})$/);
+  if (dlm) {
+    if (!tokenOk(req, url)) { res.writeHead(401); return res.end('bad token'); }
+    const entry = downloads.get(dlm[1]);
+    if (!entry || !fs.existsSync(entry.file)) { res.writeHead(404); return res.end('not found'); }
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-length': entry.size,
+      'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(entry.filename)}`,
+      'cache-control': 'no-store',
+    });
+    return fs.createReadStream(entry.file).pipe(res);
+  }
+  if (url.pathname === '/testpage-auth') {
+    // Basic-auth probe target for /testpage (test/test). Behind the
+    // gateway's Pocket ID gate in production, like the rest of the actor.
+    const expect = 'Basic ' + Buffer.from('test:test').toString('base64');
+    if (req.headers.authorization !== expect) {
+      res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="browser-hardening-test"', 'cache-control': 'no-store' });
+      return res.end('auth required');
+    }
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+    return res.end('basic auth ok');
+  }
   if (url.pathname === '/testpage') return serveFile(res, path.join(PUBLIC_DIR, 'testpage.html'));
   if (url.pathname === '/testpage2') return serveFile(res, path.join(PUBLIC_DIR, 'testpage2.html'));
   if (url.pathname === '/healthz' || url.pathname === '/readyz') { res.writeHead(200); return res.end('ok'); }
@@ -786,7 +1359,18 @@ server.on('upgrade', (req, socket, head) => {
 
 function onViewer(ws) {
   viewers.add(ws);
+  onViewersChanged();
   log('viewer connected, total', viewers.size);
+  // A (re)connecting viewer must see modals already waiting on an answer
+  // and downloads it may have missed.
+  for (const e of pendingDialogs.values()) ws.send(JSON.stringify(e.payload));
+  for (const e of pendingAuth.values()) ws.send(JSON.stringify(e.payload));
+  for (const e of pendingChoosers.values()) ws.send(JSON.stringify(e.payload));
+  for (const e of [...downloads.values()].sort((a, b) => b.created - a.created).slice(0, 5)) {
+    if (Date.now() - e.created < 24 * 3600 * 1000) {
+      ws.send(JSON.stringify({ type: 'download', id: e.id, filename: e.filename, size: e.size, existing: true }));
+    }
+  }
   ws.send(JSON.stringify(status()));
   tabList().then((tabs) => ws.readyState === 1 && ws.send(JSON.stringify({ type: 'tabs', tabs }))).catch(() => {});
   refreshNav().then(() => ws.readyState === 1 && ws.send(JSON.stringify(status())));
@@ -799,6 +1383,7 @@ function onViewer(ws) {
   });
   ws.on('close', () => {
     viewers.delete(ws);
+    onViewersChanged();
     log('viewer disconnected, total', viewers.size);
     if (!viewers.size) stopScreencast();
   });
@@ -813,6 +1398,7 @@ async function main() {
   log(saved ? `state: ${saved.tabs.length} saved tabs, nextSeq=${saved.nextSeq}, active=${saved.activeId}` : 'state: none (first run)');
   await launchDisplay();
   seedLanguagePrefs(); // before Chrome opens the profile; one-time, see above
+  seedHardeningPrefs(); // ditto; merged every cold boot, see hardening.js
   launchChromium(!!(saved && saved.tabs.length));
   const ver = await waitForCdp();
   log('chromium up:', ver.Browser);
@@ -829,6 +1415,7 @@ async function main() {
   browser = await chromium.connectOverCDP(`http://127.0.0.1:${CDP_PORT}`, { noDefaults: true });
   browser.on('disconnected', () => { shuttingDown = true; });
   context = browser.contexts()[0];
+  await setupHardening(); // before restoreTabs so restored pages get the guard
   // Follow pages: the viewer shows the most recently opened page; when it closes, fall back.
   context.on('page', (p) => {
     if (restoring) return; // restoreTabs() registers its own pages with their saved ids

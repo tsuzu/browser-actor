@@ -84,7 +84,7 @@ RUN python3 -c "import json,sys; m=json.load(open('/opt/ext/1password/manifest.j
 WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev --no-audit --no-fund && npm cache clean --force
-COPY server.js ./
+COPY server.js hardening.js ./
 COPY public ./public
 
 ENV PORT=80 CHROME_PROFILE=/data/profile STATE_DIR=/data/state

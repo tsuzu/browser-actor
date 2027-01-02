@@ -58,6 +58,11 @@
         const m = JSON.parse(ev.data);
         if (m.type === 'clipboard') return onRemoteClipboard(m.text);
         if (m.type === 'tabs') return onTabs(m.tabs);
+        if (m.type === 'dialog' || m.type === 'auth' || m.type === 'fileChooser') return enqueueModal(m);
+        if (m.type === 'dialogResolved' || m.type === 'authResolved' || m.type === 'fileChooserResolved') return resolveModal(m.id);
+        if (m.type === 'fileUploadReady') { const r = uploadReadyWaiters.get(m.id); if (r) r(); return; }
+        if (m.type === 'download') return onDownloadNotice(m);
+        if (m.type === 'notice') return showToast(m.message);
         return onStatus(m);
       }
       onFrame(ev.data);
@@ -475,6 +480,11 @@
   //  5. printable key, IME field NOT focused                         -> preventDefault, insertText(e.key)
   window.addEventListener('keydown', (e) => {
     if (e.target !== ime && e.target !== document.body && e.target !== document.documentElement) return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[ps]$/i.test(e.key)) {
+      e.preventDefault();
+      send({ type: e.key.toLowerCase() === 'p' ? 'print' : 'savePage' });
+      return;
+    }
     if (e.isComposing || composing || e.keyCode === 229) return;
     const key = normKey(e.key);
     if (key === 'Enter' && performance.now() - lastCompositionEnd < 80) return;
@@ -566,6 +576,192 @@
     if (!keysRow.hidden) { keysRow.hidden = true; scheduleResize(); }
   });
 
+  // ------------------------------------------------------------------ hardening UI (modals + toasts)
+  // JS dialogs, Basic-auth prompts and file choosers arrive from the
+  // server (they would be invisible browser UI in the remote Chrome) and
+  // are answered here; blocked-API notices and downloads arrive as
+  // toasts. All server-supplied text is inserted via textContent.
+  const modalEl = $('modal'), modalBox = $('modalbox'), toastsEl = $('toasts');
+  const modalQueue = [];
+  let modalCurrent = null;
+  const uploadReadyWaiters = new Map();
+
+  function formatBytes(n) {
+    if (n == null) return '';
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1048576).toFixed(1) + ' MB';
+  }
+  function showToast(text, link, ms = 12000) {
+    const t = document.createElement('div');
+    t.className = 'toast';
+    const x = document.createElement('button');
+    x.textContent = '×'; x.setAttribute('aria-label', '閉じる');
+    x.addEventListener('click', () => t.remove());
+    t.append(x, document.createTextNode(text));
+    if (link) {
+      t.append(document.createElement('br'));
+      const a = document.createElement('a');
+      a.href = link.href; a.textContent = link.label;
+      if (link.download) a.download = link.download;
+      t.append(a);
+    }
+    toastsEl.append(t);
+    while (toastsEl.children.length > 5) toastsEl.firstChild.remove();
+    setTimeout(() => t.remove(), ms);
+  }
+  function onDownloadNotice(m) {
+    const q = TOKEN ? `?token=${encodeURIComponent(TOKEN)}` : '';
+    showToast(`ダウンロード完了: ${m.filename} (${formatBytes(m.size)})`,
+      { href: `/download/${m.id}${q}`, label: 'この端末に保存', download: m.filename }, 60000);
+  }
+
+  function enqueueModal(item) {
+    if ((modalCurrent && modalCurrent.id === item.id) || modalQueue.some((m) => m.id === item.id)) return;
+    modalQueue.push(item);
+    showNextModal();
+  }
+  function resolveModal(id) {
+    const i = modalQueue.findIndex((m) => m.id === id);
+    if (i >= 0) modalQueue.splice(i, 1);
+    if (modalCurrent && modalCurrent.id === id) closeModal();
+  }
+  function closeModal() {
+    modalCurrent = null;
+    modalEl.hidden = true;
+    modalBox.textContent = '';
+    if (!TOUCH_UI) ime.focus({ preventScroll: true });
+    showNextModal();
+  }
+  function showNextModal() {
+    if (modalCurrent || !modalQueue.length) return;
+    modalCurrent = modalQueue.shift();
+    renderModal(modalCurrent);
+  }
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  function renderModal(item) {
+    modalBox.textContent = '';
+    const btns = el('div', 'm-btns');
+    const addBtn = (label, primary, fn) => {
+      const b = el('button', primary ? 'primary' : '', label);
+      b.type = 'button';
+      b.addEventListener('click', fn);
+      btns.append(b);
+      return b;
+    };
+    let focusEl = null;
+    let submit = null;
+    let cancel = null;
+
+    if (item.type === 'dialog') {
+      const titles = { alert: 'アラート', confirm: '確認', prompt: '入力', beforeunload: 'ページを離れますか？' };
+      modalBox.append(el('h3', '', titles[item.kind] || 'ダイアログ'));
+      if (item.host) modalBox.append(el('div', 'm-host', item.host));
+      modalBox.append(el('div', 'm-msg', item.message || ''));
+      let input = null;
+      if (item.kind === 'prompt') {
+        input = el('input'); input.type = 'text'; input.value = item.defaultValue || '';
+        modalBox.append(input); focusEl = input;
+      }
+      cancel = () => { send({ type: 'dialogResponse', id: item.id, accept: false }); resolveModal(item.id); };
+      submit = () => {
+        send({ type: 'dialogResponse', id: item.id, accept: true, promptText: input ? input.value : undefined });
+        resolveModal(item.id);
+      };
+      if (item.kind !== 'alert') addBtn(item.kind === 'beforeunload' ? 'キャンセル' : 'キャンセル', false, cancel);
+      addBtn(item.kind === 'beforeunload' ? '離れる' : 'OK', true, submit);
+    } else if (item.type === 'auth') {
+      modalBox.append(el('h3', '', '認証が必要です'));
+      modalBox.append(el('div', 'm-host',
+        `${item.host || item.origin}${item.realm ? ' — ' + item.realm : ''}${item.attempt > 1 ? `（${item.attempt}回目）` : ''}`));
+      const user = el('input'); user.type = 'text'; user.placeholder = 'ユーザー名';
+      user.autocomplete = 'username'; user.autocapitalize = 'off';
+      const pass = el('input'); pass.type = 'password'; pass.placeholder = 'パスワード';
+      pass.autocomplete = 'current-password';
+      modalBox.append(user, pass);
+      focusEl = user;
+      cancel = () => { send({ type: 'authResponse', id: item.id, cancel: true }); resolveModal(item.id); };
+      submit = () => {
+        send({ type: 'authResponse', id: item.id, username: user.value, password: pass.value });
+        pass.value = '';
+        resolveModal(item.id);
+      };
+      addBtn('キャンセル', false, cancel);
+      addBtn('ログイン', true, submit);
+    } else if (item.type === 'fileChooser') {
+      modalBox.append(el('h3', '', 'ファイル選択'));
+      if (item.host) modalBox.append(el('div', 'm-host', item.host));
+      modalBox.append(el('div', 'm-msg', 'この端末のファイルをリモートブラウザへアップロードします（上限50MB）。'));
+      const input = el('input'); input.type = 'file';
+      if (item.multiple) input.multiple = true;
+      const note = el('div', 'm-note', '');
+      modalBox.append(input, note);
+      focusEl = input;
+      cancel = () => { send({ type: 'fileChooserCancel', id: item.id }); resolveModal(item.id); };
+      const upBtn = addBtn('アップロード', true, async () => {
+        const files = [...input.files];
+        if (!files.length) return;
+        upBtn.disabled = true;
+        try {
+          await uploadFiles(item.id, files, (done, total) => {
+            note.textContent = `アップロード中… ${formatBytes(done)} / ${formatBytes(total)}`;
+          });
+          resolveModal(item.id);
+        } catch (e) {
+          note.textContent = 'アップロードに失敗しました: ' + e.message;
+          upBtn.disabled = false;
+        }
+      });
+      upBtn.disabled = true;
+      input.addEventListener('change', () => { upBtn.disabled = !input.files.length; });
+      // Cancel goes first visually: rebuild button order.
+      btns.textContent = '';
+      addBtn('キャンセル', false, cancel);
+      btns.append(upBtn);
+      submit = () => { if (!upBtn.disabled) upBtn.click(); };
+    }
+    modalBox.append(btns);
+    modalEl.hidden = false;
+    modalBox.onkeydown = (e) => {
+      if (e.key === 'Enter' && submit && e.target.tagName !== 'BUTTON') { e.preventDefault(); submit(); }
+      if (e.key === 'Escape' && cancel) { e.preventDefault(); cancel(); }
+      e.stopPropagation();
+    };
+    if (focusEl) setTimeout(() => focusEl.focus({ preventScroll: true }), 30);
+  }
+  async function uploadFiles(id, files, onProgress) {
+    const total = files.reduce((a, f) => a + f.size, 0);
+    if (total > 50 * 1024 * 1024) throw new Error('50MBを超えています');
+    send({ type: 'fileUploadStart', id, files: files.map((f) => ({ name: f.name, size: f.size })) });
+    await Promise.race([
+      new Promise((res) => uploadReadyWaiters.set(id, res)),
+      new Promise((res) => setTimeout(res, 5000)),
+    ]);
+    uploadReadyWaiters.delete(id);
+    let done = 0;
+    const CHUNK = 192 * 1024;
+    for (let i = 0; i < files.length; i++) {
+      const buf = await files[i].arrayBuffer();
+      for (let off = 0; off < buf.byteLength; off += CHUNK) {
+        const slice = new Uint8Array(buf, off, Math.min(CHUNK, buf.byteLength - off));
+        let bin = '';
+        for (let j = 0; j < slice.length; j += 32768) {
+          bin += String.fromCharCode(...slice.subarray(j, j + 32768));
+        }
+        send({ type: 'fileUploadChunk', id, index: i, data: btoa(bin) });
+        done += slice.length;
+        onProgress(done, total);
+      }
+      if (buf.byteLength === 0) onProgress(done, total);
+    }
+    send({ type: 'fileUploadEnd', id });
+  }
+
   // ------------------------------------------------------------------ toolbar
   let wasFocused = false;
   for (const id of ['kbd', 'paste']) $(id).addEventListener('pointerdown', () => { wasFocused = document.activeElement === ime; });
@@ -608,6 +804,7 @@
   if (FS_SUPPORTED && !STANDALONE) {
     $('fs').addEventListener('click', () => (isFullscreen() ? exitFullscreen() : enterFullscreen()));
   } else $('fs').hidden = true;
+  $('print').addEventListener('click', () => send({ type: 'print' }));
   $('back').addEventListener('click', () => send({ type: 'history', dir: 'back' }));
   $('fwd').addEventListener('click', () => send({ type: 'history', dir: 'forward' }));
   $('scale').value = scaleSetting;

@@ -4,7 +4,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "verify": "node verify.js"
+    "verify": "node verify.js",
+    "test": "node --test test/*.test.js"
   },
   "keywords": [],
   "author": "",

@@ -104,5 +104,38 @@
   });
   document.addEventListener('click', (e) => { document.getElementById('clickpos').textContent = `last click: ${e.clientX},${e.clientY} on <${e.target.tagName.toLowerCase()}${e.target.id ? '#' + e.target.id : ''}>`; });
 </script>
+
+<section>
+  <h2>5. Browser-UI hardening probes</h2>
+  <p>Each button exercises something Chrome would show as browser UI
+  (invisible in the viewer). Results log below; modals/notices should
+  appear in the viewer.</p>
+  <button onclick="hlog('alert: ' + (alert('hello from testpage'), 'returned'))">alert</button>
+  <button onclick="hlog('confirm: ' + confirm('Proceed?'))">confirm</button>
+  <button onclick="hlog('prompt: ' + prompt('Your name?', 'default'))">prompt</button>
+  <button onclick="window.print(); hlog('print: returned')">window.print()</button>
+  <button onclick="hlog('notification: requesting'); Notification.requestPermission().then(r => hlog('notification: ' + r))">Notification</button>
+  <button onclick="navigator.geolocation.getCurrentPosition(() => hlog('geo: got'), e => hlog('geo: err ' + e.code))">geolocation</button>
+  <button onclick="navigator.mediaDevices.getDisplayMedia().then(() => hlog('display: got'), e => hlog('display: err ' + e.name))">getDisplayMedia</button>
+  <button onclick="window.showOpenFilePicker().then(() => hlog('picker: got'), e => hlog('picker: err ' + e.name))">showOpenFilePicker</button>
+  <button onclick="navigator.credentials.get({publicKey:{challenge:new Uint8Array(32),rpId:location.hostname,allowCredentials:[],hints:['hybrid']}}).then(() => hlog('webauthn hybrid: got'), e => hlog('webauthn hybrid: err ' + e.name))">WebAuthn hybrid</button>
+  <button onclick="navigator.credentials.get({publicKey:{challenge:new Uint8Array(32),rpId:location.hostname,allowCredentials:[]}}).then(() => hlog('webauthn: got'), e => hlog('webauthn: err ' + e.name))">WebAuthn</button>
+  <button onclick="const a=document.createElement('a');a.href=window.URL.createObjectURL(new Blob(['hello download\n'],{type:'text/plain'}));a.download='testpage-download.txt';a.click();hlog('download: clicked')">download</button>
+  <a href="/testpage-auth">Basic auth page (test/test)</a> ·
+  <a href="mailto:someone@example.com">mailto link</a> ·
+  <a href="probeapp://open">external app link</a>
+  <div style="margin-top:8px">
+    <label for="hfile">File input (viewer upload)</label>
+    <input type="file" id="hfile" onchange="hlog('file: ' + [...this.files].map(f => f.name + ' (' + f.size + 'B)').join(', '))">
+  </div>
+  <div id="hlog" style="font:14px/1.5 monospace; white-space:pre-wrap; background:#111; color:#9f9; padding:8px; border-radius:4px; margin-top:8px; min-height:4em"></div>
+</section>
+<script>
+  window.__hlog = [];
+  function hlog(msg) {
+    window.__hlog.push(msg);
+    document.getElementById('hlog').textContent = window.__hlog.join('\n');
+  }
+</script>
 </body>
 </html>
