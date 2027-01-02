@@ -68,6 +68,17 @@ structurally:
   conditional mediation and cross-platform attachment, goes to
   Chrome/1Password as the passkey provider, and
   `PublicKeyCredential` capability reporting is left untouched.
+  Explicit ceremonies get only a pending watchdog: the guard adds an
+  `AbortController` (combined with any site-supplied signal), and if
+  the ceremony is still running after 1.5s the viewer shows a
+  non-blocking banner with a cancel button that aborts it. A ceremony
+  still pending after 120s (30s with no viewer connected, or 10s after
+  the last viewer disconnects) is aborted automatically so an
+  invisible prompt cannot leave the site waiting forever. Conditional
+  mediation is passed through completely untouched — it is supposed to
+  stay pending until the user picks an autofill suggestion. Timings
+  are tunable via `WEBAUTHN_PENDING_SHOW_MS`,
+  `WEBAUTHN_PENDING_TIMEOUT_MS` and `WEBAUTHN_NO_VIEWER_TIMEOUT_MS`.
   FedCM, WebOTP, digital credentials, display capture, File System
   Access pickers, Bluetooth/USB/serial/HID device pickers, the
   payment sheet, Document PiP, EyeDropper and pointer lock are

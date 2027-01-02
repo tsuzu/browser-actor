@@ -36,13 +36,26 @@ const STATE_FILE = path.join(STATE_DIR, 'tabs.json');
 // Browser-UI hardening (see hardening.js): permission/print/dialog/
 // file-chooser/download handling so invisible browser UI can never
 // freeze a page or silently swallow an action. WebAuthn is left to
-// 1Password. Kill switch for emergencies: BROWSER_HARDENING=off
+// 1Password, with only a pending watchdog (viewer cancel + timeout)
+// around explicit ceremonies. Kill switch: BROWSER_HARDENING=off
 // (template change = cold boot).
 const HARDENING = process.env.BROWSER_HARDENING !== 'off';
 const GUARD_BINDING = '__bh_' + crypto.randomBytes(8).toString('hex');
 const DOWNLOAD_DIR = process.env.DOWNLOAD_DIR || '/data/downloads';
 const UPLOAD_TMP_DIR = path.join(path.dirname(STATE_DIR), 'tmp-uploads');
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const envMs = (name, fallback) => {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+// Explicit WebAuthn watchdog timings. The pending banner appears only
+// if the ceremony is still running after the show delay (quick 1Password
+// completions stay silent); the timeout aborts a ceremony whose prompt
+// is stuck in invisible browser UI. With no viewer connected nobody can
+// answer a prompt, so the bound is shorter.
+const WEBAUTHN_SHOW_MS = envMs('WEBAUTHN_PENDING_SHOW_MS', 1500);
+const WEBAUTHN_TIMEOUT_MS = envMs('WEBAUTHN_PENDING_TIMEOUT_MS', 120000);
+const WEBAUTHN_NO_VIEWER_TIMEOUT_MS = envMs('WEBAUTHN_NO_VIEWER_TIMEOUT_MS', 30000);
 // Virtual monitor the headful window lives on (physical px). Pages must
 // report this monitor as screen.width/height no matter what size the
 // viewer window is, like a real 4K display; the browser window itself is
@@ -502,6 +515,7 @@ function registerPage(p, savedId) {
     p.on('dialog', (d) => onDialog(p, d));
     p.on('filechooser', (fc) => onFileChooser(p, fc));
     p.on('download', (dl) => onDownload(p, dl));
+    p.on('close', () => resolveWebAuthnForPage(p));
     p.on('framenavigated', (f) => denyPermissionsForUrl(f.url()));
     setupAuthInterception(p);
   }
@@ -545,6 +559,7 @@ setInterval(pushTabs, 2000).unref();
 const pendingDialogs = new Map(); // id -> {dialog, page, payload, timer}
 const pendingAuth = new Map(); // id -> {session, requestId, payload, timer}
 const pendingChoosers = new Map(); // id -> {chooser, page, payload, timer, upload}
+const pendingWebAuthn = new Map(); // id -> {id, page, frame, host, operation, hints, startedAt, shown, showTimer, timeoutTimer, cancelling}
 const downloads = new Map(); // id -> {id, filename, size, created, file}
 const deniedOrigins = new Set();
 const noticeThrottle = new Map();
@@ -809,6 +824,94 @@ function handleFileUpload(ws, msg) {
   }
 }
 
+// --- WebAuthn pending watchdog ---------------------------------------------
+// Explicit passkey ceremonies pass through to 1Password untouched; the
+// guard only reports start/end and holds an AbortController. If a
+// ceremony is still pending after WEBAUTHN_SHOW_MS the viewer gets a
+// non-blocking banner with a cancel button (a modal would block clicks
+// on a visible 1Password prompt). A timeout aborts ceremonies stuck in
+// invisible browser UI. Conditional mediation is never reported here.
+function webauthnPayload(entry) {
+  return {
+    type: 'webauthnPending', id: entry.id, host: entry.host,
+    operation: entry.operation, hints: entry.hints,
+    startedAt: entry.startedAt, tabId: pageIds.get(entry.page) || null,
+  };
+}
+function resolveWebAuthn(id, why) {
+  const entry = pendingWebAuthn.get(id);
+  if (!entry) return;
+  pendingWebAuthn.delete(id);
+  clearTimeout(entry.showTimer);
+  clearTimeout(entry.timeoutTimer);
+  if (entry.shown) broadcast({ type: 'webauthnResolved', id });
+  log('webauthn', entry.operation, 'settled', why || '', entry.host || '');
+}
+function resolveWebAuthnForPage(page) {
+  for (const [id, e] of [...pendingWebAuthn]) {
+    if (e.page === page) resolveWebAuthn(id, '(page closed)');
+  }
+}
+async function cancelWebAuthn(id, why) {
+  const entry = pendingWebAuthn.get(id);
+  if (!entry || entry.cancelling) return;
+  entry.cancelling = true;
+  clearTimeout(entry.timeoutTimer);
+  log('webauthn', entry.operation, 'cancelling', why || '', entry.host || '');
+  try {
+    await entry.frame.evaluate(({ name, requestId }) => {
+      const f = window[name];
+      return typeof f === 'function' ? f(requestId) : false;
+    }, { name: GUARD_BINDING + '_cancel', requestId: id });
+  } catch (e) {
+    log('webauthn cancel evaluate failed:', e.message);
+  }
+  if (why === '(timeout)') {
+    throttledNotice('webauthn-timeout',
+      `パスキー${entry.operation === 'create' ? '登録' : '認証'}が完了しなかったためキャンセルしました（${entry.host}）`);
+  }
+  // The guard's webauthn-end normally resolves the entry; if the abort
+  // did not settle the promise (provider ignored the signal), still
+  // clear the banner instead of leaving it up forever.
+  setTimeout(() => resolveWebAuthn(id, why + ' (no end event)'), 3000).unref();
+}
+function scheduleWebAuthnTimeout(entry) {
+  clearTimeout(entry.timeoutTimer);
+  const limit = viewers.size ? WEBAUTHN_TIMEOUT_MS : WEBAUTHN_NO_VIEWER_TIMEOUT_MS;
+  const remaining = Math.max(0, limit - (Date.now() - entry.startedAt));
+  entry.timeoutTimer = setTimeout(() => cancelWebAuthn(entry.id, '(timeout)'), remaining);
+  entry.timeoutTimer.unref();
+}
+function onWebAuthnStart(source, payload) {
+  const id = String((payload && payload.id) || '');
+  const operation = payload && payload.operation;
+  if (!/^[0-9a-f]{16}$/.test(id) || (operation !== 'get' && operation !== 'create')) return;
+  if (pendingWebAuthn.has(id) || pendingWebAuthn.size >= 20) return;
+  const entry = {
+    id,
+    page: source.page,
+    frame: source.frame,
+    host: String((payload && payload.host) || '').slice(0, 200),
+    operation,
+    hints: Array.isArray(payload.hints)
+      ? payload.hints.filter((h) => typeof h === 'string').slice(0, 4) : [],
+    startedAt: Date.now(),
+    shown: false,
+    cancelling: false,
+    showTimer: null,
+    timeoutTimer: null,
+  };
+  entry.showTimer = setTimeout(() => {
+    entry.shown = true;
+    broadcast(webauthnPayload(entry));
+  }, WEBAUTHN_SHOW_MS);
+  entry.showTimer.unref();
+  pendingWebAuthn.set(id, entry);
+  scheduleWebAuthnTimeout(entry);
+  log('webauthn', operation, 'pending', entry.host || '',
+    entry.hints.length ? 'hints=' + entry.hints.join(',') : '');
+}
+
 // --- Downloads -------------------------------------------------------------
 function registerDownload(filename, file, size) {
   const id = path.basename(file).split('__')[0];
@@ -945,12 +1048,18 @@ async function savePageToDownload(page) {
   }
 }
 
-// Guard binding: blocked-API notices and window.print() rerouting.
+// Guard binding: blocked-API notices, window.print() rerouting and
+// WebAuthn pending state.
 async function onGuardNotify(source, payload) {
   const kind = payload && payload.kind;
   const host = String((payload && payload.host) || '');
   const detail = String((payload && payload.detail) || '');
   if (kind === 'print') return printPageToDownload(source.page);
+  if (kind === 'webauthn-start') return onWebAuthnStart(source, payload);
+  if (kind === 'webauthn-end') {
+    return resolveWebAuthn(String((payload && payload.id) || ''),
+      '(' + String((payload && payload.outcome) || 'settled') + ')');
+  }
   const make = hardening.BLOCK_MESSAGES[kind];
   if (make) throttledNotice(kind + '|' + host, make(host, detail));
   log('guard blocked', kind, 'on', host || '(no host)');
@@ -977,7 +1086,7 @@ async function setupHardening() {
     denyPermissionsForUrl(p.url());
     p.evaluate(script).catch(() => {});
   }
-  log('hardening on; webauthn left to 1Password');
+  log('hardening on; webauthn left to 1Password (pending watchdog on)');
 }
 
 // When the last viewer goes away, pending modals would freeze their
@@ -985,7 +1094,13 @@ async function setupHardening() {
 // period that covers a quick reconnect.
 let viewerGoneTimer = null;
 function onViewersChanged() {
-  if (viewers.size) { clearTimeout(viewerGoneTimer); return; }
+  if (viewers.size) {
+    clearTimeout(viewerGoneTimer);
+    // A viewer arriving extends pending WebAuthn ceremonies from the
+    // no-viewer bound to the normal timeout.
+    for (const entry of pendingWebAuthn.values()) scheduleWebAuthnTimeout(entry);
+    return;
+  }
   clearTimeout(viewerGoneTimer);
   viewerGoneTimer = setTimeout(() => {
     if (viewers.size) return;
@@ -994,6 +1109,7 @@ function onViewersChanged() {
     }
     for (const id of [...pendingAuth.keys()]) settleAuth(id, null, '(viewer gone)');
     for (const id of [...pendingChoosers.keys()]) settleChooser(id, [], '(viewer gone)');
+    for (const id of [...pendingWebAuthn.keys()]) cancelWebAuthn(id, '(viewer gone)');
   }, 10000);
   viewerGoneTimer.unref();
 }
@@ -1162,6 +1278,9 @@ async function handleViewerMessage(ws, msg) {
   }
   if (msg.type === 'fileChooserCancel' || msg.type.startsWith('fileUpload')) {
     return handleFileUpload(ws, msg);
+  }
+  if (msg.type === 'webauthnCancel') {
+    return cancelWebAuthn(String(msg.id || ''), '(viewer)');
   }
   if (!current) return;
   if (msg.type === 'print') return printPageToDownload(current.page);
@@ -1366,6 +1485,9 @@ function onViewer(ws) {
   for (const e of pendingDialogs.values()) ws.send(JSON.stringify(e.payload));
   for (const e of pendingAuth.values()) ws.send(JSON.stringify(e.payload));
   for (const e of pendingChoosers.values()) ws.send(JSON.stringify(e.payload));
+  for (const e of pendingWebAuthn.values()) {
+    if (e.shown) ws.send(JSON.stringify(webauthnPayload(e)));
+  }
   for (const e of [...downloads.values()].sort((a, b) => b.created - a.created).slice(0, 5)) {
     if (Date.now() - e.created < 24 * 3600 * 1000) {
       ws.send(JSON.stringify({ type: 'download', id: e.id, filename: e.filename, size: e.size, existing: true }));

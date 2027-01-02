@@ -13,8 +13,8 @@ test('sanitizeFilename strips paths and control chars', () => {
 });
 
 // Run the guard script in a fake page and exercise it.
-function makePage(hostname) {
-  const calls = { notify: [], origGet: 0, origCreate: 0, origOpen: [] };
+function makePage(hostname, impl = {}) {
+  const calls = { notify: [], origGet: 0, origCreate: 0, origOpen: [], getOptions: [], createOptions: [] };
   const listeners = {};
   const window = {
     location: { hostname },
@@ -31,8 +31,14 @@ function makePage(hostname) {
   window.document = document;
   const navigator = {
     credentials: {
-      get: async () => { calls.origGet++; return 'credential'; },
-      create: async () => { calls.origCreate++; return 'created'; },
+      get: async (options) => {
+        calls.origGet++; calls.getOptions.push(options);
+        return impl.get ? impl.get(options) : 'credential';
+      },
+      create: async (options) => {
+        calls.origCreate++; calls.createOptions.push(options);
+        return impl.create ? impl.create(options) : 'created';
+      },
     },
     mediaDevices: { getDisplayMedia: async () => 'stream' },
     bluetooth: { requestDevice: async () => 'device' },
@@ -40,6 +46,17 @@ function makePage(hostname) {
     serial: { requestPort: async () => 'port' },
     hid: { requestDevice: async () => [] },
   };
+  if (impl.lockCredentials) {
+    // Simulate the extension's restored-tab lock: non-configurable
+    // getter/setter that ignores assignment (measured 2027-01-02).
+    for (const name of ['get', 'create']) {
+      const orig = navigator.credentials[name];
+      Object.defineProperty(navigator.credentials, name, {
+        configurable: false, enumerable: true,
+        get: () => orig, set: () => {},
+      });
+    }
+  }
   window.navigator = navigator;
   window.PublicKeyCredential = function () {};
   window.PublicKeyCredential.isConditionalMediationAvailable = async () => true;
@@ -60,6 +77,9 @@ function makePage(hostname) {
       constructor(message, name) { super(message); this.name = name; }
     },
     console,
+    AbortController,
+    AbortSignal,
+    crypto: require('node:crypto').webcrypto,
     setInterval: () => 0,
     clearInterval: () => {},
   };
@@ -91,9 +111,74 @@ test('guard passes all WebAuthn through to the passkey provider', async () => {
   }), 'created');
   assert.strictEqual(calls.origGet, 3);
   assert.strictEqual(calls.origCreate, 1);
-  assert.deepStrictEqual(calls.notify, []);
+  // Explicit ceremonies are watched (start/end), conditional mediation
+  // is passed through completely untouched.
+  assert.deepStrictEqual(calls.notify.map((n) => n.kind), [
+    'webauthn-start', 'webauthn-end',
+    'webauthn-start', 'webauthn-end',
+    'webauthn-start', 'webauthn-end',
+  ]);
+  assert.ok(calls.getOptions[0].signal instanceof AbortSignal);
+  assert.strictEqual(calls.getOptions[2], getOptions[2]);
+  assert.ok(calls.createOptions[0].signal instanceof AbortSignal);
   assert.strictEqual(await window.PublicKeyCredential.isConditionalMediationAvailable(), true);
   assert.strictEqual(await window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(), true);
+});
+
+test('guard watchdog can abort a pending explicit WebAuthn ceremony', async () => {
+  const { navigator, calls, window } = makePage('example.com', {
+    get: (options) => new Promise((_, reject) => {
+      options.signal.addEventListener('abort', () => {
+        const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+      });
+    }),
+  });
+  const pending = navigator.credentials.get({
+    publicKey: { challenge: new Uint8Array(1), hints: ['hybrid'] },
+  });
+  const start = calls.notify.find((n) => n.kind === 'webauthn-start');
+  assert.ok(start && /^[0-9a-f]{16}$/.test(start.id));
+  assert.deepStrictEqual(start.hints, ['hybrid']);
+  assert.strictEqual(window.__bh_test_cancel(start.id), true);
+  await assert.rejects(pending, (e) => e.name === 'AbortError');
+  const end = calls.notify.find((n) => n.kind === 'webauthn-end');
+  assert.strictEqual(end.outcome, 'aborted');
+  assert.strictEqual(window.__bh_test_cancel(start.id), false);
+});
+
+test('guard watchdog preserves a site-supplied abort signal', async () => {
+  const { navigator } = makePage('example.com', {
+    get: (options) => new Promise((_, reject) => {
+      options.signal.addEventListener('abort', () => {
+        const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+      });
+    }),
+  });
+  const site = new AbortController();
+  const pending = navigator.credentials.get({
+    publicKey: { challenge: new Uint8Array(1) },
+    signal: site.signal,
+  });
+  site.abort();
+  await assert.rejects(pending, (e) => e.name === 'AbortError');
+});
+
+test('guard watchdog works when credential methods are locked (restored tab)', async () => {
+  const { navigator, calls, window } = makePage('example.com', {
+    lockCredentials: true,
+    get: (options) => new Promise((_, reject) => {
+      options.signal.addEventListener('abort', () => {
+        const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+      });
+    }),
+  });
+  const pending = navigator.credentials.get({
+    publicKey: { challenge: new Uint8Array(1), hints: ['hybrid'] },
+  });
+  const start = calls.notify.find((n) => n.kind === 'webauthn-start');
+  assert.ok(start, 'watchdog saw the ceremony through the proxy fallback');
+  assert.strictEqual(window.__bh_test_cancel(start.id), true);
+  await assert.rejects(pending, (e) => e.name === 'AbortError');
 });
 
 test('guard still rejects non-WebAuthn credential prompts', async () => {

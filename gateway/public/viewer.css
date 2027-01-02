@@ -95,6 +95,11 @@ body { position: fixed; inset: 0; -webkit-user-select: none; user-select: none; 
   padding: 9px 12px; border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,.5); word-break: break-word; }
 .toast a { color: #93c5fd; font-weight: 600; }
 .toast button { float: right; background: none; border: 0; color: #9ca3af; font-size: 15px; cursor: pointer; padding: 0 0 0 8px; }
+.toast.persistent { border-left: 3px solid #f59e0b; }
+.toast .toast-note { color: #d1d5db; font-size: 12px; margin-top: 2px; }
+.toast button.toast-action { float: none; margin-top: 8px; padding: 7px 16px; border-radius: 6px;
+  background: #374151; color: #fff; font-size: 14px; min-height: 36px; }
+.toast button.toast-action:disabled { opacity: .5; }
 #modal { position: absolute; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center;
   background: rgba(0,0,0,.55); padding: 16px; box-sizing: border-box; }
 #modal[hidden] { display: none; }

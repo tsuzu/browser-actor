@@ -62,6 +62,8 @@
         if (m.type === 'dialogResolved' || m.type === 'authResolved' || m.type === 'fileChooserResolved') return resolveModal(m.id);
         if (m.type === 'fileUploadReady') { const r = uploadReadyWaiters.get(m.id); if (r) r(); return; }
         if (m.type === 'download') return onDownloadNotice(m);
+        if (m.type === 'webauthnPending') return onWebAuthnPending(m);
+        if (m.type === 'webauthnResolved') return resolveWebAuthnToast(m.id);
         if (m.type === 'notice') return showToast(m.message);
         return onStatus(m);
       }
@@ -607,8 +609,47 @@
       t.append(a);
     }
     toastsEl.append(t);
-    while (toastsEl.children.length > 5) toastsEl.firstChild.remove();
+    trimToasts();
     setTimeout(() => t.remove(), ms);
+  }
+  function trimToasts() {
+    // Persistent toasts (pending WebAuthn) are never trimmed away.
+    let transient = [...toastsEl.children].filter((t) => !t.classList.contains('persistent'));
+    while (transient.length > 5) {
+      transient[0].remove();
+      transient = [...toastsEl.children].filter((t) => !t.classList.contains('persistent'));
+    }
+  }
+  // Pending explicit WebAuthn ceremony: non-blocking banner (a modal
+  // would cover a visible 1Password prompt) with a cancel button that
+  // aborts the ceremony server-side. Removed on webauthnResolved.
+  const webauthnToasts = new Map();
+  function onWebAuthnPending(m) {
+    if (webauthnToasts.has(m.id)) return;
+    const t = document.createElement('div');
+    t.className = 'toast persistent webauthn';
+    const title = document.createElement('div');
+    title.textContent = `パスキー${m.operation === 'create' ? '登録' : '認証'}待機中${m.host ? `（${m.host}）` : ''}`;
+    const note = document.createElement('div');
+    note.className = 'toast-note';
+    note.textContent = (m.hints || []).includes('hybrid')
+      ? 'スマホ側の確認待ちかもしれません。表示が見えなければキャンセルできます。'
+      : '1Passwordの表示が見えなければキャンセルできます。';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'toast-action';
+    cancel.textContent = 'キャンセル';
+    cancel.addEventListener('click', () => {
+      cancel.disabled = true;
+      send({ type: 'webauthnCancel', id: m.id });
+    });
+    t.append(title, note, cancel);
+    toastsEl.append(t);
+    webauthnToasts.set(m.id, t);
+  }
+  function resolveWebAuthnToast(id) {
+    const t = webauthnToasts.get(id);
+    if (t) { t.remove(); webauthnToasts.delete(id); }
   }
   function onDownloadNotice(m) {
     const q = TOKEN ? `?token=${encodeURIComponent(TOKEN)}` : '';

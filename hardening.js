@@ -5,9 +5,11 @@
 // Anything Chrome renders as browser UI — permission prompts, print
 // preview, file pickers, Basic-auth dialogs, download shelf — is
 // invisible and unclickable there, and several of them leave the page
-// (or its promise) pending forever. WebAuthn is deliberately left
-// alone: 1Password is the passkey provider in this browser, including
-// hybrid and conditional-mediation flows. Measured on browser-v9 in a
+// (or its promise) pending forever. WebAuthn is never rejected or
+// capability-masked: 1Password is the passkey provider in this browser,
+// including hybrid and conditional-mediation flows. Explicit ceremonies
+// only get a pending watchdog (viewer notice + abort) so an invisible
+// prompt cannot leave the site waiting forever. Measured on browser-v9 in a
 // disposable pod (2027-01-02): window.print() freezes the page outright;
 // WebAuthn hybrid/conditional, Notification, geolocation, getDisplayMedia,
 // MIDI, USB and clipboard-read leave promises pending; JS dialogs are
@@ -58,9 +60,11 @@ function sanitizeFilename(name, fallback = 'download') {
 // Init script injected into every frame (context.addInitScript) and
 // evaluated once into already-restored pages. Idempotent. `bindingName`
 // is a per-boot random Playwright binding the guard uses to notify the
-// server (blocked-API notices, print requests); a page that discovers
-// and calls it can only trigger a viewer toast or a PDF of itself being
-// offered to the viewer, so the exposure is acceptable.
+// server (blocked-API notices, print requests, WebAuthn pending state);
+// a page that discovers and calls it can only trigger a viewer toast or
+// a PDF of itself being offered to the viewer, so the exposure is
+// acceptable. The companion `<binding>_cancel` function lets the server
+// abort a watched WebAuthn ceremony by id.
 function guardScript({ bindingName }) {
   const config = JSON.stringify({ bindingName });
   return `(() => {
@@ -69,11 +73,11 @@ function guardScript({ bindingName }) {
   Object.defineProperty(window, '__browserHardening', { value: 1 });
   const CFG = ${config};
   const host = location.hostname.toLowerCase();
-  const notify = (kind, detail) => {
+  const notify = (kind, detail, extra) => {
     try {
       const f = window[CFG.bindingName];
       if (typeof f === 'function') {
-        const r = f({ kind, detail: String(detail == null ? '' : detail).slice(0, 200), host });
+        const r = f({ kind, detail: String(detail == null ? '' : detail).slice(0, 200), host, ...(extra || {}) });
         if (r && r.catch) r.catch(() => {});
         return r;
       }
@@ -83,13 +87,85 @@ function guardScript({ bindingName }) {
   const reject = (name) => Promise.reject(new DOMException(
     'Blocked: this browser cannot show the required system dialog', name));
 
-  // --- Non-WebAuthn credential prompts -----------------------------------
+  // --- Credential prompts -------------------------------------------------
   // Public-key credentials are never rejected or capability-masked here:
-  // 1Password handles passkeys in this browser. Only credential types
-  // whose browser UI cannot be shown in the viewer are rejected.
+  // 1Password handles passkeys in this browser. Explicit ceremonies get
+  // an AbortController watchdog so the viewer can cancel one whose
+  // prompt landed in invisible browser UI; conditional mediation is
+  // left completely alone because it is supposed to stay pending until
+  // the user picks an autofill suggestion. Only non-WebAuthn credential
+  // types whose browser UI cannot be shown are rejected.
   let reassertCredentials = () => {};
   if (navigator.credentials) {
     const creds = navigator.credentials;
+    const pendingWebAuthn = new Map();
+    const cancelName = CFG.bindingName + '_cancel';
+    const cancelWebAuthn = (id) => {
+      const controller = pendingWebAuthn.get(String(id || ''));
+      if (!controller) return false;
+      controller.abort();
+      return true;
+    };
+    try {
+      Object.defineProperty(window, cancelName, { value: cancelWebAuthn });
+    } catch {
+      try { window[cancelName] = cancelWebAuthn; } catch {}
+    }
+    const newRequestId = () => {
+      try {
+        const bytes = new Uint8Array(8);
+        crypto.getRandomValues(bytes);
+        return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+      } catch {
+        return Math.floor(Math.random() * 0xffffffffffff).toString(16).padStart(12, '0')
+          + Math.floor(Math.random() * 0xffff).toString(16).padStart(4, '0');
+      }
+    };
+    const watchWebAuthn = (operation, options, orig) => {
+      if (!options || !options.publicKey || options.mediation === 'conditional'
+        || options.__bhWatched || typeof AbortController === 'undefined') {
+        return orig(options);
+      }
+      const controller = new AbortController();
+      let signal = controller.signal;
+      const siteSignal = options.signal;
+      if (siteSignal) {
+        if (siteSignal.aborted) controller.abort(siteSignal.reason);
+        else if (typeof AbortSignal !== 'undefined' && AbortSignal.any) {
+          signal = AbortSignal.any([siteSignal, controller.signal]);
+        } else if (siteSignal.addEventListener) {
+          siteSignal.addEventListener('abort', () => controller.abort(siteSignal.reason), { once: true });
+        }
+      }
+      const id = newRequestId();
+      const hints = Array.isArray(options.publicKey.hints)
+        ? options.publicKey.hints.filter((h) => typeof h === 'string').slice(0, 4) : [];
+      const next = { ...options, signal };
+      try { Object.defineProperty(next, '__bhWatched', { value: 1 }); } catch {}
+      pendingWebAuthn.set(id, controller);
+      notify('webauthn-start', '', { id, operation, hints });
+      let result;
+      try {
+        result = orig(next);
+      } catch (e) {
+        pendingWebAuthn.delete(id);
+        notify('webauthn-end', '', { id, outcome: 'rejected' });
+        throw e;
+      }
+      return Promise.resolve(result).then(
+        (value) => {
+          pendingWebAuthn.delete(id);
+          notify('webauthn-end', '', { id, outcome: 'resolved' });
+          return value;
+        },
+        (e) => {
+          pendingWebAuthn.delete(id);
+          notify('webauthn-end', '', {
+            id, outcome: controller.signal.aborted ? 'aborted' : 'rejected',
+          });
+          throw e;
+        });
+    };
     const wrapGet = (origGet) => {
       const f = (options) => {
         const o = options || {};
@@ -97,8 +173,9 @@ function guardScript({ bindingName }) {
           if (o.identity) { notify('fedcm'); return reject('NotAllowedError'); }
           if (o.otp) { notify('webotp'); return reject('NotAllowedError'); }
           if (o.digital) { notify('digital-credential'); return reject('NotAllowedError'); }
+          return origGet(options);
         }
-        return origGet(options);
+        return watchWebAuthn('get', options, origGet);
       };
       f.__bh = 1;
       return f;
@@ -106,27 +183,73 @@ function guardScript({ bindingName }) {
     const wrapCreate = (origCreate) => {
       const f = (options) => {
         const o = options || {};
-        if (!o.publicKey && o.digital) {
-          notify('digital-credential');
-          return reject('NotAllowedError');
+        if (!o.publicKey) {
+          if (o.digital) {
+            notify('digital-credential');
+            return reject('NotAllowedError');
+          }
+          return origCreate(options);
         }
-        return origCreate(options);
+        return watchWebAuthn('create', options, origCreate);
       };
       f.__bh = 1;
       return f;
     };
+    const installMethod = (name, wrap) => {
+      try {
+        if (creds[name].__bh) return true;
+        creds[name] = wrap(creds[name].bind(creds));
+        if (creds[name].__bh) return true;
+      } catch {}
+      // Some extension-injected methods sit behind a getter/setter that
+      // ignores plain assignment (restored tabs); try defining the
+      // wrapper as an own property instead.
+      try {
+        Object.defineProperty(creds, name, {
+          value: wrap(creds[name].bind(creds)), configurable: true, writable: true,
+        });
+        return !!creds[name].__bh;
+      } catch { return false; }
+    };
+    // Restored tabs: the extension may already have locked
+    // credentials.get/create behind a non-configurable getter/setter
+    // that ignores assignment (measured 2027-01-02), so the wrapper
+    // cannot be installed on the object itself. Fall back to replacing
+    // navigator.credentials with a Proxy whose get/create are the
+    // wrappers, delegating to whatever method the original object has
+    // at call time. (Code that captured the original object reference
+    // before the guard ran still bypasses this until it re-reads
+    // navigator.credentials or the page navigates.)
+    let proxyInstalled = false;
+    const installProxy = () => {
+      if (proxyInstalled || typeof Proxy === 'undefined') return;
+      const target = creds;
+      const wrappedGet = wrapGet((options) => target.get(options));
+      const wrappedCreate = wrapCreate((options) => target.create(options));
+      const proxy = new Proxy(target, {
+        get(t, prop) {
+          if (prop === 'get') return wrappedGet;
+          if (prop === 'create') return wrappedCreate;
+          const value = Reflect.get(t, prop, t);
+          return typeof value === 'function' ? value.bind(t) : value;
+        },
+      });
+      try {
+        Object.defineProperty(navigator, 'credentials', {
+          value: proxy, configurable: true,
+        });
+        proxyInstalled = navigator.credentials === proxy;
+      } catch {}
+    };
     const installCredentials = () => {
-      try {
-        if (!creds.get.__bh) creds.get = wrapGet(creds.get.bind(creds));
-      } catch {}
-      try {
-        if (!creds.create.__bh) creds.create = wrapCreate(creds.create.bind(creds));
-      } catch {}
+      const getOk = installMethod('get', wrapGet);
+      const createOk = installMethod('create', wrapCreate);
+      if (!getOk || !createOk) installProxy();
     };
     installCredentials();
     // Extensions can replace credential methods after the init script;
-    // re-assert only the non-WebAuthn blocks. Public-key calls always
-    // pass through to whatever provider is underneath.
+    // re-assert the wrapper around whatever provider is underneath.
+    // Public-key calls still pass through; the wrapper only watches.
     reassertCredentials = installCredentials;
   }
 
