@@ -6,6 +6,8 @@
 //    --headless) so sites see a normal window/screen/focus profile instead
 //    of headless tells; the viewer still only sees the page via screencast.
 //  - viewer channel: screencast frames + input + resize over one WebSocket
+//  - agent channel (/agent/ws): pending-dialog/auth/file-chooser/WebAuthn
+//    events and responses without screencast or human-presence side effects
 //  - CDP passthrough (/json/*, /devtools/* and /cdp/<token>/...) for agent clients
 
 const http = require('http');
@@ -51,7 +53,7 @@ const envMs = (name, fallback) => {
 // Explicit WebAuthn watchdog timings. The pending banner appears only
 // if the ceremony is still running after the show delay (quick 1Password
 // completions stay silent); the timeout aborts a ceremony whose prompt
-// is stuck in invisible browser UI. With no viewer connected nobody can
+// is stuck in invisible browser UI. With no responder connected nobody can
 // answer a prompt, so the bound is shorter.
 const WEBAUTHN_SHOW_MS = envMs('WEBAUTHN_PENDING_SHOW_MS', 1500);
 const WEBAUTHN_TIMEOUT_MS = envMs('WEBAUTHN_PENDING_TIMEOUT_MS', 120000);
@@ -374,7 +376,12 @@ async function waitForCdp() {
 }
 
 // ---------------------------------------------------------------- viewer state
-const viewers = new Set(); // ws clients
+const viewers = new Set(); // human viewer ws clients (screencast + input)
+const agents = new Set(); // agent event-channel ws clients (no screencast)
+// A "responder" can answer pending browser-UI events: a human viewer or
+// an agent subscribed to /agent/ws. A bare CDP connection does not count
+// (Playwright auto-dismisses dialogs/auth when it has no handlers).
+const responderCount = () => viewers.size + agents.size;
 let browser, context;
 let current = null; // { page, session }
 let screencastOn = false;
@@ -387,6 +394,7 @@ const navHooked = new WeakSet();
 function broadcast(obj) {
   const s = JSON.stringify(obj);
   for (const v of viewers) if (v.readyState === 1) v.send(s);
+  for (const a of agents) if (a.readyState === 1) a.send(s);
 }
 
 function status() {
@@ -395,6 +403,8 @@ function status() {
     url: current ? current.page.url() : '',
     pages: context ? context.pages().length : 0,
     agents: agentConns,
+    viewers: viewers.size,
+    agentResponders: agents.size,
     humanActive: Date.now() - lastHumanInput < 5000,
     viewport,
     nav: navState,
@@ -511,7 +521,7 @@ function registerPage(p, savedId) {
   if (HARDENING) {
     // Registering a dialog listener disables Playwright's silent
     // auto-dismiss; onDialog always settles (viewer answer, safe
-    // default with no viewer, or timeout) so pages never freeze.
+    // default with no responder, or timeout) so pages never freeze.
     p.on('dialog', (d) => onDialog(p, d));
     p.on('filechooser', (fc) => onFileChooser(p, fc));
     p.on('download', (dl) => onDownload(p, dl));
@@ -552,10 +562,10 @@ setInterval(pushTabs, 2000).unref();
 // Viewer-visible handling for everything Chrome would otherwise show as
 // invisible browser UI (see hardening.js for the measured v9 behaviour).
 // Pending modals (JS dialog / Basic auth / file chooser) are broadcast to
-// viewers and answered over the viewer WebSocket; with no viewer
-// connected they resolve immediately to the safe default (dismiss /
-// cancel) instead of freezing the page, and a timeout does the same if
-// a connected viewer never answers.
+// viewers and agent responders and answered over either WebSocket; with
+// no responder connected they resolve immediately to the safe default
+// (dismiss / cancel) instead of freezing the page, and a timeout does
+// the same if a connected responder never answers. First response wins.
 const pendingDialogs = new Map(); // id -> {dialog, page, payload, timer}
 const pendingAuth = new Map(); // id -> {session, requestId, payload, timer}
 const pendingChoosers = new Map(); // id -> {chooser, page, payload, timer, upload}
@@ -634,12 +644,12 @@ function onDialog(page, dialog) {
     defaultValue: String(dialog.defaultValue() || '').slice(0, 500),
     host: hostOf(page.url()), tabId: pageIds.get(page) || null,
   };
-  if (!viewers.size) {
+  if (!responderCount()) {
     // Nobody can answer: safe default now, never freeze the page.
     // beforeunload accepts so navigation/close is not trapped.
     const accept = kind === 'beforeunload';
     Promise.resolve(accept ? dialog.accept() : dialog.dismiss()).catch(() => {});
-    log('dialog', kind, accept ? 'accepted' : 'dismissed', '(no viewer)');
+    log('dialog', kind, accept ? 'accepted' : 'dismissed', '(no responder)');
     return;
   }
   const timer = setTimeout(() => {
@@ -722,11 +732,11 @@ function onAuthRequired(page, session, ev) {
   const prev = authAttempts.get(key);
   const count = prev && Date.now() - prev.at < 120000 ? prev.count + 1 : 1;
   authAttempts.set(key, { count, at: Date.now() });
-  if (!viewers.size || count > 3) {
+  if (!responderCount() || count > 3) {
     session.send('Fetch.continueWithAuth', {
       requestId: ev.requestId, authChallengeResponse: { response: 'CancelAuth' },
     }).catch(() => {});
-    log('auth cancelled', !viewers.size ? '(no viewer)' : '(too many attempts)', origin);
+    log('auth cancelled', !responderCount() ? '(no responder)' : '(too many attempts)', origin);
     if (count > 3) throttledNotice('auth-attempts', `Basic認証の試行回数が上限に達したため中止しました（${hostOf(origin)}）`);
     return;
   }
@@ -763,9 +773,9 @@ function onFileChooser(page, chooser) {
     type: 'fileChooser', id, multiple: !!chooser.isMultiple(),
     host: hostOf(page.url()), tabId: pageIds.get(page) || null,
   };
-  if (!viewers.size) {
+  if (!responderCount()) {
     Promise.resolve(chooser.setFiles([])).catch(() => {});
-    log('filechooser cancelled (no viewer)');
+    log('filechooser cancelled (no responder)');
     return;
   }
   const timer = setTimeout(() => {
@@ -867,7 +877,7 @@ async function cancelWebAuthn(id, why) {
     log('webauthn cancel evaluate failed:', e.message);
   }
   if (why === '(timeout)') {
-    throttledNotice('webauthn-timeout',
+    throttledNotice('webauthn-timeout|' + entry.host,
       `パスキー${entry.operation === 'create' ? '登録' : '認証'}が完了しなかったためキャンセルしました（${entry.host}）`);
   }
   // The guard's webauthn-end normally resolves the entry; if the abort
@@ -877,7 +887,7 @@ async function cancelWebAuthn(id, why) {
 }
 function scheduleWebAuthnTimeout(entry) {
   clearTimeout(entry.timeoutTimer);
-  const limit = viewers.size ? WEBAUTHN_TIMEOUT_MS : WEBAUTHN_NO_VIEWER_TIMEOUT_MS;
+  const limit = responderCount() ? WEBAUTHN_TIMEOUT_MS : WEBAUTHN_NO_VIEWER_TIMEOUT_MS;
   const remaining = Math.max(0, limit - (Date.now() - entry.startedAt));
   entry.timeoutTimer = setTimeout(() => cancelWebAuthn(entry.id, '(timeout)'), remaining);
   entry.timeoutTimer.unref();
@@ -1089,29 +1099,29 @@ async function setupHardening() {
   log('hardening on; webauthn left to 1Password (pending watchdog on)');
 }
 
-// When the last viewer goes away, pending modals would freeze their
-// pages until timeout; settle them to the safe default after a grace
-// period that covers a quick reconnect.
-let viewerGoneTimer = null;
-function onViewersChanged() {
-  if (viewers.size) {
-    clearTimeout(viewerGoneTimer);
-    // A viewer arriving extends pending WebAuthn ceremonies from the
-    // no-viewer bound to the normal timeout.
+// When the last responder (viewer or agent) goes away, pending modals
+// would freeze their pages until timeout; settle them to the safe
+// default after a grace period that covers a quick reconnect.
+let responderGoneTimer = null;
+function onRespondersChanged() {
+  if (responderCount()) {
+    clearTimeout(responderGoneTimer);
+    // A responder arriving extends pending WebAuthn ceremonies from the
+    // no-responder bound to the normal timeout.
     for (const entry of pendingWebAuthn.values()) scheduleWebAuthnTimeout(entry);
     return;
   }
-  clearTimeout(viewerGoneTimer);
-  viewerGoneTimer = setTimeout(() => {
-    if (viewers.size) return;
+  clearTimeout(responderGoneTimer);
+  responderGoneTimer = setTimeout(() => {
+    if (responderCount()) return;
     for (const [id, e] of [...pendingDialogs]) {
-      settleDialog(id, e.payload.kind === 'beforeunload', undefined, '(viewer gone)');
+      settleDialog(id, e.payload.kind === 'beforeunload', undefined, '(responder gone)');
     }
-    for (const id of [...pendingAuth.keys()]) settleAuth(id, null, '(viewer gone)');
-    for (const id of [...pendingChoosers.keys()]) settleChooser(id, [], '(viewer gone)');
-    for (const id of [...pendingWebAuthn.keys()]) cancelWebAuthn(id, '(viewer gone)');
+    for (const id of [...pendingAuth.keys()]) settleAuth(id, null, '(responder gone)');
+    for (const id of [...pendingChoosers.keys()]) settleChooser(id, [], '(responder gone)');
+    for (const id of [...pendingWebAuthn.keys()]) cancelWebAuthn(id, '(responder gone)');
   }, 10000);
-  viewerGoneTimer.unref();
+  responderGoneTimer.unref();
 }
 
 // attachTo is serialized: a tab switch, follow-newest and close-fallback can never interleave.
@@ -1262,29 +1272,48 @@ function requestResize(w, h, dpr) {
   }).catch((e) => log('resize error', e.message));
 }
 
-// ---------------------------------------------------------------- input from viewer
-async function handleViewerMessage(ws, msg) {
-  if (msg.type === 'ack') return ackFrame(msg.sessionId);
-  if (msg.type === 'resize') return requestResize(msg.width, msg.height, msg.dpr);
+// ---------------------------------------------------------------- responder messages
+// Shared by the human viewer and the agent event channel: answering
+// pending browser-UI events, plus print/save (optionally by tabId).
+// Returns true when the message was a responder message.
+async function handleResponderMessage(ws, msg, who) {
   if (msg.type === 'dialogResponse') {
-    return settleDialog(String(msg.id || ''), !!msg.accept, msg.promptText, '(viewer)');
+    settleDialog(String(msg.id || ''), !!msg.accept, msg.promptText, who);
+    return true;
   }
   if (msg.type === 'authResponse') {
     const creds = msg.cancel ? null : {
       username: String(msg.username || '').slice(0, 500),
       password: String(msg.password || '').slice(0, 500),
     };
-    return settleAuth(String(msg.id || ''), creds, '(viewer)');
+    settleAuth(String(msg.id || ''), creds, who);
+    return true;
   }
   if (msg.type === 'fileChooserCancel' || msg.type.startsWith('fileUpload')) {
-    return handleFileUpload(ws, msg);
+    handleFileUpload(ws, msg);
+    return true;
   }
   if (msg.type === 'webauthnCancel') {
-    return cancelWebAuthn(String(msg.id || ''), '(viewer)');
+    await cancelWebAuthn(String(msg.id || ''), who);
+    return true;
   }
+  if (msg.type === 'print' || msg.type === 'savePage') {
+    const page = (msg.tabId && pageById(String(msg.tabId))) || (current && current.page);
+    if (page) {
+      if (msg.type === 'print') await printPageToDownload(page);
+      else await savePageToDownload(page);
+    }
+    return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------- input from viewer
+async function handleViewerMessage(ws, msg) {
+  if (msg.type === 'ack') return ackFrame(msg.sessionId);
+  if (msg.type === 'resize') return requestResize(msg.width, msg.height, msg.dpr);
+  if (await handleResponderMessage(ws, msg, '(viewer)')) return;
   if (!current) return;
-  if (msg.type === 'print') return printPageToDownload(current.page);
-  if (msg.type === 'savePage') return savePageToDownload(current.page);
   const s = current.session;
   switch (msg.type) {
     case 'mouse':
@@ -1469,19 +1498,17 @@ server.on('upgrade', (req, socket, head) => {
     if (cdp.denied) { socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n'); return; }
     return proxyCdpUpgrade(req, socket, head, cdp.upstream);
   }
-  if (url.pathname === '/ws') {
+  if (url.pathname === '/ws' || url.pathname === '/agent/ws') {
     if (!tokenOk(req, url)) { socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n'); return; }
-    return wss.handleUpgrade(req, socket, head, (ws) => onViewer(ws));
+    const handler = url.pathname === '/agent/ws' ? onAgent : onViewer;
+    return wss.handleUpgrade(req, socket, head, (ws) => handler(ws));
   }
   socket.destroy();
 });
 
-function onViewer(ws) {
-  viewers.add(ws);
-  onViewersChanged();
-  log('viewer connected, total', viewers.size);
-  // A (re)connecting viewer must see modals already waiting on an answer
-  // and downloads it may have missed.
+// Replay everything a (re)connecting responder needs: pending events,
+// recent downloads, status and tabs.
+function replayPending(ws) {
   for (const e of pendingDialogs.values()) ws.send(JSON.stringify(e.payload));
   for (const e of pendingAuth.values()) ws.send(JSON.stringify(e.payload));
   for (const e of pendingChoosers.values()) ws.send(JSON.stringify(e.payload));
@@ -1495,6 +1522,13 @@ function onViewer(ws) {
   }
   ws.send(JSON.stringify(status()));
   tabList().then((tabs) => ws.readyState === 1 && ws.send(JSON.stringify({ type: 'tabs', tabs }))).catch(() => {});
+}
+
+function onViewer(ws) {
+  viewers.add(ws);
+  onRespondersChanged();
+  log('viewer connected, total', viewers.size);
+  replayPending(ws);
   refreshNav().then(() => ws.readyState === 1 && ws.send(JSON.stringify(status())));
   if (!screencastOn && current) startScreencast().catch((e) => log('screencast error', e.message));
   ws.on('message', (data, isBinary) => {
@@ -1505,9 +1539,33 @@ function onViewer(ws) {
   });
   ws.on('close', () => {
     viewers.delete(ws);
-    onViewersChanged();
+    onRespondersChanged();
     log('viewer disconnected, total', viewers.size);
     if (!viewers.size) stopScreencast();
+  });
+}
+
+// Agent event channel: same pending-event protocol as the viewer, but
+// no screencast frames, no viewport/human-presence side effects, and no
+// input injection (agents drive pages over CDP). Connecting counts as a
+// responder, so pending events wait for an answer instead of settling
+// to the safe default; first response (human or agent) wins.
+function onAgent(ws) {
+  agents.add(ws);
+  onRespondersChanged();
+  log('agent connected, total', agents.size);
+  replayPending(ws);
+  ws.on('message', (data, isBinary) => {
+    if (isBinary) return;
+    let msg;
+    try { msg = JSON.parse(data.toString()); } catch { return; }
+    Promise.resolve(handleResponderMessage(ws, msg, '(agent)'))
+      .catch((e) => log('agent input error', msg.type, e.message));
+  });
+  ws.on('close', () => {
+    agents.delete(ws);
+    onRespondersChanged();
+    log('agent disconnected, total', agents.size);
   });
 }
 

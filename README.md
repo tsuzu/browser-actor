@@ -111,6 +111,19 @@ structurally:
   store), downloads never prompt and go to `/data/downloads`, popups
   and multiple downloads allowed so their prompts cannot block.
 
+- **Agent channel**: `GET /agent/ws` (WebSocket upgrade, same token /
+  Pocket ID gate as the viewer) gives agents the same pending-event
+  protocol without screencast frames or human-presence side effects.
+  Events: `dialog`, `auth`, `fileChooser`, `webauthnPending`,
+  `download`, `notice`, `status`, `tabs` (pending state and recent
+  downloads are replayed on connect). Responses: `dialogResponse`,
+  `authResponse`, `fileChooserCancel` / `fileUpload*`, `webauthnCancel`,
+  and `print` / `savePage` (optional `tabId`; the resulting PDF/MHTML
+  arrives as a `download` event for `/download/<id>`). Connecting counts
+  as a responder — pending events wait for an answer instead of settling
+  to the safe default — and the first response, human or agent, wins. A
+  bare CDP connection does not count as a responder.
+
 Kill switch: `BROWSER_HARDENING=off` (env is template-fixed, so flipping
 it is a template change = cold boot + 1Password re-unlock, like any
 actor change). `/testpage` section 5 exercises all of the above;
