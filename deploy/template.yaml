@@ -1,5 +1,9 @@
 metadata:
   atespace: browser
+  # v10: v9 + browser-UI hardening (viewer/agent modals for dialogs,
+  # Basic auth, file chooser; print/save as downloads; permission
+  # denial; WebAuthn pending watchdog with cancel, no rejection —
+  # 1Password stays the passkey provider) — 2027-01-02.
   # v9: v8 + viewport may exceed the virtual monitor's CSS size
   # (portrait phone at 50%/Fit: 804x1360@dpr2 was height-capped to
   # 992, leaving a black band under the canvas) — 2027-01-01.
@@ -24,15 +28,15 @@ metadata:
   # never deployed to prod (folded into v5). v3: cpu 1500m -> 3000m
   # (2026-12-21). v2: memory 3Gi -> 6Gi (2026-12-18). Templates are
   # immutable; repoint the suspended actor with
-  # `kubectl-ate update actor main -a browser --template browser-v9`
+  # `kubectl-ate update actor main -a browser --template browser-v10`
   # (keeps the durableDir profile, cold-boots, 1Password needs re-unlock).
-  name: browser-v9
+  name: browser-v10
 workerSelector:
   matchLabels:
     workload: browser
 containers:
 - name: browser
-  image: ghcr.io/tsuzu/browser-actor@sha256:4ee30d93502bea69e6db8dceb7a21f316ee6f11e30454787f416106aab01edd3
+  image: ghcr.io/tsuzu/browser-actor@sha256:f39e493c4b0c8915140f3a500ee88e703718ec20af240c65ada78143a5bb66f3
   wakeupProbe:
     httpGet:
       path: /readyz
