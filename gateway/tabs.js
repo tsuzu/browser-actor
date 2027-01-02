@@ -26,6 +26,17 @@
 // anything that would take the tab count below TAB_KEEP_MIN. A safety
 // cap (TAB_MAX) closes oldest-unchanged tabs beyond it even before the
 // age threshold, with the same exclusions.
+//
+// blob: / data: / view-source: are NOT exempt: they are web-origin
+// content (e.g. Webull document tabs). Exempting them let 48 dead
+// blob tabs accumulate and, because the cap counted exempt tabs while
+// candidates were non-exempt only, real tabs got closed in their place
+// (2027-01-02). A blob: tab whose title is the blob URL itself is a
+// failed load (session restore after cold boot: blob URLs do not
+// survive it, so restored tabs are error pages with nothing in them);
+// those are immediate candidates, bypassing age/cap/keep-min, after a
+// DOM probe confirms the error page. The cap counts non-exempt tabs
+// only, so exempt tabs never create pressure on real ones.
 const CLOSE_AFTER_MS = parseInt(process.env.TAB_CLOSE_AFTER_MS || String(24 * 3600 * 1000), 10);
 const KEEP_MIN = parseInt(process.env.TAB_KEEP_MIN || '5', 10);
 const TAB_MAX = parseInt(process.env.TAB_MAX || '25', 10);
@@ -39,7 +50,17 @@ function cleanUrl(u) {
 }
 
 function isExempt(url) {
-  return /^(chrome|chrome-extension|about|devtools|view-source|data|blob):/i.test(url || '');
+  return /^(chrome|chrome-extension|about|devtools):/i.test(url || '');
+}
+
+// Failed-load signature for a blob: tab: Chrome titles the error page
+// with the URL itself. A live blob document (PDF viewer etc.) carries
+// a document title or an empty one. Suspected-dead tabs are confirmed
+// by DOM probe before closing (see closeStaleTabs); a tab probed alive
+// is marked notDead in state and treated as a normal tab until its
+// URL/title changes.
+function isSuspectedDead(target, entry) {
+  return /^blob:/i.test(target.url || '') && target.title === target.url && !(entry && entry.notDead);
 }
 
 // Pure decision step, exported for tests. Mutates `state` (the seen map)
@@ -58,22 +79,33 @@ function decide(targets, state, now, opts = {}) {
       state.set(t.id, { url: t.url, title: t.title, lastChange: now });
     }
   }
-  if (pages.length <= keepMin) return { candidates: [], tabs: pages.length };
+  const dead = pages
+    .filter((t) => !isExempt(t.url) && isSuspectedDead(t, state.get(t.id)))
+    .map((t) => ({ target: t, ageMs: now - state.get(t.id).lastChange, dead: true }));
+  const deadIds = new Set(dead.map((e) => e.target.id));
   // Most recently changed tab is the foreground proxy: never close it.
+  // Dead tabs do not count: closing them is the point, and one of them
+  // being "newest" must not shield it or expose a real tab.
   let newestId = null; let newestAt = -1;
-  for (const t of pages.filter((p) => !isExempt(p.url))) {
+  for (const t of pages.filter((p) => !isExempt(p.url) && !deadIds.has(p.id))) {
     const at = state.get(t.id).lastChange;
     if (at > newestAt) { newestAt = at; newestId = t.id; }
   }
   const eligible = pages
-    .filter((t) => t.id !== newestId && !isExempt(t.url))
+    .filter((t) => t.id !== newestId && !isExempt(t.url) && !deadIds.has(t.id))
     .map((t) => ({ target: t, ageMs: now - state.get(t.id).lastChange }))
     .sort((a, b) => b.ageMs - a.ageMs);
-  const overCap = Math.max(0, pages.length - tabMax);
-  const candidates = [];
+  // Cap pressure comes from non-exempt tabs only (dead ones excluded:
+  // they are already leaving). Exempt tabs must not push real tabs out.
+  const counted = pages.filter((p) => !isExempt(p.url) && !deadIds.has(p.id)).length;
+  const overCap = Math.max(0, counted - tabMax);
+  const candidates = [...dead];
+  let normal = 0;
   for (const e of eligible) {
-    if (pages.length - candidates.length <= keepMin) break;
-    if (e.ageMs >= closeAfterMs || candidates.length < overCap) candidates.push(e);
+    // Keep-min guards normal closures against the post-close total;
+    // dead closures bypass it (an error page is not a tab worth keeping).
+    if (pages.length - dead.length - normal <= keepMin) break;
+    if (e.ageMs >= closeAfterMs || normal < overCap) { candidates.push(e); normal++; }
   }
   return { candidates, tabs: pages.length };
 }
@@ -103,6 +135,29 @@ async function hasUnsavedInput(cdpSession, target) {
   }
 }
 
+// Error-page confirmation for suspected-dead blob tabs. Returns true
+// only when the DOM is Chrome's neterror page; false when a live
+// document answered; null on probe error/timeout (fail-safe: keep and
+// retry next run, without marking the tab alive).
+async function probeErrorPage(cdpSession, target) {
+  if (!target.webSocketDebuggerUrl) return null;
+  let s;
+  try {
+    s = await cdpSession(new URL(target.webSocketDebuggerUrl).pathname);
+    const expr = `!!document.querySelector('#main-frame-error, .main-frame-error')`;
+    const r = await Promise.race([
+      s.send('Runtime.evaluate', { expression: expr, returnByValue: true }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 5000)),
+    ]);
+    const v = r.result && r.result.result && r.result.result.value;
+    return typeof v === 'boolean' ? v : null;
+  } catch {
+    return null;
+  } finally {
+    if (s) s.close();
+  }
+}
+
 // deps: { listTargets, closeTarget, cdpSession } — injected by proxy.js
 // (internal CDP) and by tests. Returns a summary object; also logs one
 // line per closed tab (title + origin/path only, no query strings).
@@ -113,9 +168,24 @@ async function closeStaleTabs(deps, opts = {}) {
   const { candidates, tabs } = decide(targets, state, now, opts);
   const closed = [];
   const kept = [];
-  for (const { target, ageMs } of candidates) {
+  for (const { target, ageMs, dead } of candidates) {
     if (opts.dryRun) { kept.push({ id: target.id, reason: 'dry-run' }); continue; }
-    if (await hasUnsavedInput(deps.cdpSession, target)) {
+    if (dead) {
+      const err = await probeErrorPage(deps.cdpSession, target);
+      if (err === false) {
+        // Live document that merely titles itself with its URL: mark
+        // alive so it is judged as a normal tab from now on.
+        const entry = state.get(target.id) || { url: target.url, title: target.title, lastChange: now };
+        state.set(target.id, { ...entry, notDead: true });
+        kept.push({ id: target.id, reason: 'blob-alive' });
+        continue;
+      }
+      if (err === null) {
+        kept.push({ id: target.id, reason: 'dead-probe-failed' });
+        continue;
+      }
+      // Confirmed error page: no unsaved-input probe, nothing to save.
+    } else if (await hasUnsavedInput(deps.cdpSession, target)) {
       // Treat as used now so we do not re-probe it every hour.
       state.set(target.id, { url: target.url, title: target.title, lastChange: now });
       kept.push({ id: target.id, reason: 'unsaved-input' });
@@ -142,4 +212,4 @@ async function closeStaleTabs(deps, opts = {}) {
   return summary;
 }
 
-module.exports = { decide, closeStaleTabs, isExempt, cleanUrl, CLOSE_AFTER_MS, KEEP_MIN, TAB_MAX };
+module.exports = { decide, closeStaleTabs, isExempt, isSuspectedDead, cleanUrl, CLOSE_AFTER_MS, KEEP_MIN, TAB_MAX };
